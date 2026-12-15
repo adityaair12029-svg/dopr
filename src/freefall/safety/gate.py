@@ -4257,6 +4257,7 @@ class SafetyGate:
         platform: str | None = None,
         fast_path: bool = True,
         profile: str = GATE_MAIN,
+        read_only_tools: set[str] | Callable[[str], bool] | None = None,
     ):
         if profile not in (GATE_MAIN, GATE_FLOOR):
             raise ValueError(f"unknown gate profile {profile!r}")
@@ -4326,6 +4327,7 @@ class SafetyGate:
         self.confirm = confirm
         self.live = live
         self.confirmations = confirmations
+        self.read_only_tools = read_only_tools
         self.held: set[str] = set()
         # Lines whose typed line breaks assess let into a document's text
         # area (_inserts_lines), by id, until finalize: ordered_verdict skips
@@ -4468,7 +4470,20 @@ class SafetyGate:
             return Verdict("confirm", ESCAPED_REASON)
         return None
 
+    def is_read_only_tool(self, name: str) -> bool:
+        """Return True only when the user explicitly marked this tool read-only."""
+        if self.read_only_tools is None:
+            return False
+        if callable(self.read_only_tools):
+            return bool(self.read_only_tools(name))
+        return name in self.read_only_tools
+
     def rule_check(self, cmd: Command, held: Iterable[str] = ()) -> Verdict | None:
+        if cmd.verb == "tool":
+            name = cmd.args["name"]
+            if self.is_read_only_tool(name):
+                return Verdict("allow", f"read-only tool: {name}")
+            return Verdict("confirm", f"calls tool {name}")
         if cmd.verb in TEXT_VERBS:
             text = cmd.args["text"]
             v = self.text_rules(text)
