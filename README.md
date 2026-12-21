@@ -247,6 +247,8 @@ freefall run --live --text "search for Jev in the browser" \
   --provider openrouter:openai/gpt-6.1-terra --decider openai:gpt-6-luna
 ```
 
+On Windows, `open "Name"` opens an app from the Start menu, a folder such as Downloads, or a link. It never opens a file or an uninstaller.
+
 Talk instead of typing:
 
 ```bash
