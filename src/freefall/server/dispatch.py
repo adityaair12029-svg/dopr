@@ -502,8 +502,10 @@ class WireSink(Executor):
         observed = reply.get("observed")
         if isinstance(observed, dict) and isinstance(observed.get("via"), str):
             result.via = observed["via"][:32]
-        if cmd.verb == "open" and isinstance(observed, dict) and observed.get("open") in OPEN_KINDS:
-            result.opened_kind = observed["open"]
+        if cmd.verb == "open" and isinstance(observed, dict):
+            kind = observed.get("open")
+            if isinstance(kind, str) and kind in OPEN_KINDS:
+                result.opened_kind = kind
         if cmd.verb == "open":
             s.opened_kind = result.opened_kind  # the instant open's front check reads it
         switches = (  # only an open can move the target, and only on the client's say-so
