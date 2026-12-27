@@ -464,6 +464,7 @@ public final class ClientSession {
     /// What this client tells the brain it can do.
     var capabilities: [String] {
         var c = Freefall.capabilities
+        c.append("task.outcome")
         if overlay != nil {
             c.append("say.stream")  // the bubble shows a say line's words as they stream
             c.append("draw")
@@ -2172,7 +2173,7 @@ public final class ClientSession {
                 let next = Self.linkBrowserOwner(tracked: openedForTask, id: t.task_id, state: t.state)
                 openedForTask = next.owner
                 if next.forget { work.async { [executor] in executor.openedApp = nil } }
-                if t.state == "done", overlay?.model.state != .error { overlay?.model.set(state: .done) }
+                if t.state == "done", !t.needsInput, overlay?.model.state != .error { overlay?.model.set(state: .done) }
                 noteTask(t)
                 events.task(t)
             }
