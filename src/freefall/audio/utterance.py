@@ -216,6 +216,10 @@ _TRAIL = re.compile(rf"(?:\s+(?:{_POLITE}))+$")
 _ASCII_TAGS = re.compile(r"\[[^\]]*\]|\([^)]*\)|\*[^*]*\*|[♪♫]+")
 
 
+def is_hesitation(text: str) -> bool:
+    return _norm(text) in {"mm-hmm", "mm hmm", "mhm", "uh-huh", "uh huh", "um", "uh"}
+
+
 def _ascii_clean(text: str) -> str:
     words = _ASCII_TAGS.sub(" ", text or "")
     if not any(unicodedata.category(ch)[0] in "LN" for ch in words):

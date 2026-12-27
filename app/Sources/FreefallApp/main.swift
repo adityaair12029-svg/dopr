@@ -30,6 +30,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     var commandPanel: NSPanel?
     /// Notes each app other than Freefall that becomes active (AppState.appActivated).
     var activationWatch: NSObjectProtocol?
+    private var micPanel: FloatingMicPanel?
     private var indicatorObserver: AnyCancellable?
     /// Built-in updates (design: src/freefall/update.py): nothing is asked until the user clicks
     /// "Check for Updates…" or turns on the daily check.
@@ -127,6 +128,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         state.openCommandBox = { [weak self] in self?.openCommandBox() }
         state.shortcutsChanged = { [weak self] in self?.registerShortcuts() }
         registerShortcuts()
+        state.showFloatingMic = { [weak self] in self?.showMicPanel() }
+        if state.defaults.bool(forKey: "floatingMicVisible") { showMicPanel() }
+        let workspace = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.willSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
+            workspace.addObserver(self, selector: #selector(stopFloatingMic), name: name, object: nil)
+        }
         state.recordStatus()  // what `freefall-client doctor` reports for this app, not for a terminal
         // Look for a signed-in Codex CLI up front, so a user on the Demo model
         // or without a key is offered the ChatGPT plan without opening Settings.
@@ -145,6 +152,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             }
         }
     }
+
+    @objc func showMicPanel() {
+        if micPanel == nil {
+            micPanel = FloatingMicPanel(state: state, openCommands: { [weak self] in self?.openCommandBox() },
+                                        openSettings: { [weak self] in self?.show("settings") },
+                                        hide: { [weak self] in self?.hideMicPanel() })
+        }
+        popover.performClose(nil)
+        commandPanel?.orderOut(nil)
+        state.defaults.set(true, forKey: "floatingMicVisible")
+        micPanel?.showOnCurrentDisplay()
+    }
+
+    @objc func hideMicPanel() {
+        state.stopFloatingMic()
+        micPanel?.orderOut(nil)
+        state.defaults.set(false, forKey: "floatingMicVisible")
+    }
+
+    @objc func stopFloatingMic() { state.stopFloatingMic() }
 
     /// Settings > General > Run onboarding again: a fresh flow from the welcome.
     /// The consent already given stays; the disclosure page asks again only for a new company.
@@ -359,6 +386,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     func applicationWillTerminate(_ n: Notification) {
+        state.stopFloatingMic()
         state.session?.close()
         state.cancelChatGPTSignIn?()  // a `codex login` still waiting stops with the app
         state.brain.stop()  // only stops a brain this app started
@@ -421,6 +449,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             }
             m.addItem(.separator())
         }
+        let visible = micPanel?.isVisible == true
+        let mic = NSMenuItem(title: visible ? "Hide floating mic" : "Show floating mic",
+                             action: visible ? #selector(hideMicPanel) : #selector(showMicPanel), keyEquivalent: "")
+        mic.target = self
+        m.addItem(mic)
         let settings = NSMenuItem(title: "Settings…", action: #selector(openSettingsWindow), keyEquivalent: ",")
         settings.target = self
         m.addItem(settings)

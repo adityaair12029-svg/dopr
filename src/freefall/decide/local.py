@@ -12,6 +12,7 @@ import time
 from typing import Sequence
 
 from ..audio.utterance import is_stop
+from ..instant import shortcut_name
 from ..types import Frame
 from .addressed import REQUEST, UNSURE, addressed
 from .base import Answer, Question
@@ -444,6 +445,22 @@ def addressed_probability(text: str) -> float:
     if len(text.split()) <= 6 and is_stop(text):
         return REQUEST
     return REQUEST if p == UNSURE and imperative(text) else p
+
+
+_REQUEST_PREFIX = re.compile(
+    r"^(?:(?:hey|okay|ok|please|can you|could you|would you|and then|then)\b[\s,.!?…—-]*)+", re.I
+)
+_ADDRESS = re.compile(r"^freefall\b[\s,.!?…—-]*", re.I)
+
+
+def direct_request(text: str) -> bool:
+    """Local check for a continuously open mic: the local decider's own
+    `addressed_to_agent` reading, or a named shortcut ("next tab"). Calling
+    the app's name alone is not a task."""
+    request = _REQUEST_PREFIX.sub("", text)
+    if (address := _ADDRESS.match(request)) and not _REQUEST_PREFIX.sub("", request[address.end() :]).strip():
+        return False
+    return addressed_probability(text) >= REQUEST or shortcut_name(request) is not None
 
 
 def risk_level(text: str, levels: int = 5) -> float:

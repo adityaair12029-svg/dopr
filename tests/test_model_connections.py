@@ -479,6 +479,7 @@ def test_first_audio_of_a_request_warms_once():
     s.cfg, s.warming = Config(provider="fake:demo", decider="fake"), None  # start_warming: no planner warm-up
     s.warm_connections = lambda: calls.append(1)
     s.audio, s.audio_overflow, s.live = bytearray(), False, None
+    s.handsfree_vad = None  # the floating mic is off: push to talk
     s.feed_early = lambda payload: None
 
     def pcm(n):
