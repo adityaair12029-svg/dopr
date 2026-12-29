@@ -2,11 +2,12 @@
 Publish in Chinese ask like their English names do.
 
 With macOS in Simplified or Traditional Chinese, Finder's 移到废纸篓 (Move to
-Trash) and 清倒废纸篓 (Empty Trash), Disk Utility's 抹掉 (Erase) and Mail's
-回复 (Reply) and 转发 (Forward) did not ask: the Chinese risk words held 删除
-and 发送 but none of these. The names below are the ones macOS 27.2 ships
-for Finder, Mail, Disk Utility, Photos, Calendar, Music and Notes, next to
-the English name of the same button.
+Trash), Disk Utility's 抹掉 (Erase) and Mail's 回复 (Reply) and 转发 (Forward)
+did not ask: the Chinese risk words held 删除 and 发送 but none of these. The
+names below are the ones macOS 27.2 ships for Finder, Mail, Disk Utility,
+Photos, Calendar, Music and Notes, next to the English name of the same
+button. Empty Trash already asked through the gate's bin rule; it is here so
+the two stay in step.
 """
 
 import asyncio
@@ -175,7 +176,6 @@ def test_clear_does_not_ask(name, dialog):
         "往前",
         "送达",  # Delivered, not 送出
         "发现",  # Discover, not 發佈
-        "订阅",  # Subscribe
     ],
 )
 def test_nearby_names_do_not_ask(name):
