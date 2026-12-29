@@ -103,6 +103,55 @@ def test_nesting_never_splits_what_stayed_one_task(text):
     assert queue.split(text) is None
 
 
+# A client trims a request before it sends it, so a pasted list whose every line
+# was indented arrives with its first line at the margin and the rest indented.
+@pytest.mark.parametrize(
+    "pasted, items",
+    [
+        ("  1. open Notes\n  2. open Mail\n  3. open Safari", ["open Notes", "open Mail", "open Safari"]),
+        ("\t1.\topen Notes\n\t2.\topen Mail\n\t3.\topen Safari", ["open Notes", "open Mail", "open Safari"]),
+        ("\t•\topen Notes\n\t•\topen Mail\n\t•\topen Safari", ["open Notes", "open Mail", "open Safari"]),
+        ("\n".join(f"{i:>2}. task {i}" for i in range(1, 12)), [f"task {i}" for i in range(1, 12)]),
+    ],
+    ids=["spaces", "tabs", "macOS bullets", "right-aligned numbers"],
+)
+def test_a_pasted_list_that_lost_its_first_indent_is_still_its_tasks(pasted, items):
+    assert pasted[0].isspace()
+    assert queue.split(pasted) == queue.TaskList(items)
+    assert queue.split(pasted.strip()) == queue.TaskList(items)
+
+
+def test_an_extra_space_before_the_next_number_is_not_nesting():
+    """The follow-up in public #3528: a stray space made task 2 part of task 1."""
+    assert queue.split("1. open Notes\n 2. open Mail\n3. open Safari") == queue.TaskList(
+        ["open Notes", "open Mail", "open Safari"]
+    )
+
+
+def test_a_pasted_list_that_lost_its_first_indent_keeps_its_nested_lines():
+    steps = "  1. write the steps down:\n     1. Open Settings\n     2. Select Wi-Fi\n  2. open Mail"
+    listed = queue.TaskList(["write the steps down:\n     1. Open Settings\n     2. Select Wi-Fi", "open Mail"])
+    assert queue.split(steps) == listed
+    assert queue.split(steps.strip()) == listed
+
+    bullets = "\t•\tmake a note with:\n\t\t•\tmilk\n\t\t•\teggs\n\t•\topen Mail"
+    listed = queue.TaskList(["make a note with:\n\t\t•\tmilk\n\t\t•\teggs", "open Mail"])
+    assert queue.split(bullets) == listed
+    assert queue.split(bullets.strip()) == listed
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "- make a note with:\n  - milk\n  - eggs",  # nested bullets, or a list that lost its indent: not known
+        "1. write the steps down:\n   1. Open Settings\n   2. Select Wi-Fi",
+        "• make a note with:\n\t• milk\n\t• eggs",
+    ],
+)
+def test_one_item_and_its_own_lines_stay_one_task(text):
+    assert queue.split(text) is None
+
+
 def test_cli_texts_make_a_list_and_the_keep_going_line_is_not_a_task():
     listed = queue.from_texts(["open Notes", "keep going if one fails", "open Safari"])
     assert listed.items == ["open Notes", "open Safari"] and listed.keep_going
@@ -353,6 +402,20 @@ def test_localized_task_list_requires_a_new_confirmation_and_stops_on_decline(mo
             assert [t["state"] for t in await session.call("tasks")] == ["done", "stopped", "stopped"]
 
     asyncio.run(run())
+
+
+def test_the_session_runs_each_task_of_a_pasted_macos_list():
+    """macOS writes a bulleted list as TAB, bullet, TAB; the Mac app sends it trimmed."""
+    log = []
+
+    async def body(s):
+        scripted(s, ["done", "done", "done"], log)
+        await s.start(user=True, text="\t•\topen Notes\n\t•\tmake a note\n\t•\topen Safari\n".strip())
+        await (s.list_job or s.job)
+        assert log == ["open Notes", "make a note", "open Safari"]
+        assert [t["outcome"] for t in await s.call("tasks")] == ["completed"] * 3
+
+    with_session(body)
 
 
 def test_the_session_stops_the_list_after_a_failure_and_says_why_on_the_rest():

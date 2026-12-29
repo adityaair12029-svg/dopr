@@ -41,6 +41,15 @@ lines, and the next outer item ("2. Open Calendar") is a task of its own.
 An indented box ("  - [ ] milk") is still an item of its own, so an open
 item under a checked parent runs. Indented prose is not a list line: the
 text stays one task, as before.
+
+Indentation alone does not make a line content. Clients trim a request, so
+a pasted list whose every line was indented arrives with only its first line
+at the margin. A deeper line is still the next task when its number is the
+one after the item's ("1. Open Notes", "  2. Open Mail"), unless the item
+has numbered lines of its own at that depth. macOS writes a bulleted list as
+TAB, bullet, TAB, so after a first line that starts "•", TAB, a line with
+that TAB still in front is the next task too. Other bullets under a bullet
+can be either, and stay with the item.
 """
 
 from __future__ import annotations
@@ -50,7 +59,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
 MAX_ITEMS = 20
-ITEM = re.compile(r"^\s*(?:\d{1,2}[.)]|[-*•])\s+(?P<text>\S.*?)\s*$")
+ITEM = re.compile(r"^\s*(?:(?P<number>\d{1,2})[.)]|[-*•])\s+(?P<text>\S.*?)\s*$")
 # A Markdown task-list box at the start of an item: "[ ]" open, "[x]" done.
 BOX = re.compile(r"^\[(?P<mark>[ xX])\]\s+(?P<text>\S.*)$")
 # Said when every item of a checklist is already checked (public #3324).
@@ -174,16 +183,28 @@ def split(text: str) -> TaskList | None:
         return _cjk_list(lines[1:], japanese=lines[0].lstrip().startswith("タスク"))
     owner: list[str] | None = None  # the list the last task-starting item went to
     owner_indent = 0
+    owner_number: int | None = None
+    steps_indent: int | None = None  # the least indent of the numbered lines inside that item
+    trimmed_bullets = bool(lines) and lines[0].startswith("•\t")  # a macOS list without its first TAB
     for i, line in enumerate(lines):
         if m := ITEM.match(line):
             indent = len(line) - len(line.lstrip())
+            number = int(m["number"]) if m["number"] else None
             box = BOX.match(m["text"])
-            if owner is not None and indent > owner_indent and not box:
+            follows = (
+                number is not None
+                and owner_number is not None
+                and number == owner_number + 1
+                and (steps_indent is None or indent < steps_indent)
+            ) or (trimmed_bullets and line.startswith("\t•\t"))
+            if owner is not None and indent > owner_indent and not box and not follows:
                 # A list line indented under an item is that item's content
                 # (public #3528): the bullets of its note, the steps it writes
                 # down. A box is a task of its own, so an open one under a
                 # checked parent still runs.
                 owner[-1] += "\n" + line.rstrip()
+                if number is not None:
+                    steps_indent = indent if steps_indent is None else min(steps_indent, indent)
                 continue
             if box:
                 owner = items if box["mark"] == " " else checked
@@ -191,7 +212,7 @@ def split(text: str) -> TaskList | None:
             else:
                 owner = items
                 owner.append(m["text"])
-            owner_indent = indent
+            owner_indent, owner_number, steps_indent = indent, number, None
         elif KEEP_GOING.match(line):
             keep_going = True
         elif i == 0 and HEADING.match(line):
