@@ -2381,8 +2381,9 @@ public final class Executor {
     // MARK: - open "name"
 
     /// Name -> app or folder on this Mac (OpenTarget), else a running app by
-    /// name or bundle id. Replaceable in tests.
-    public var resolveOpen: (String) -> OpenTarget? = { name in
+    /// name or bundle id. Throws `ApplicationNames.DidYouMean` when nothing
+    /// has that name and one app's is close. Replaceable in tests.
+    public var resolveOpen: (String) throws -> OpenTarget? = { name in
         let fm = FileManager.default
         let isFolder: (String) -> Bool = { p in
             var dir: ObjCBool = false
@@ -2393,7 +2394,7 @@ public final class Executor {
             return t
         }
         if !name.hasPrefix("/"), !name.hasPrefix("~"), let url = Apps.find(name)?.bundleURL { return .app(path: url.path) }
-        return ApplicationNames.installed(name)
+        return try ApplicationNames.find(name)
     }
 
     /// Opens the app (NSWorkspace) or the folder (in Finder). `activate`:
@@ -2532,11 +2533,16 @@ public final class Executor {
                 }
                 target = .link(url: url, browser: browser)
             } else {
-                guard let resolved = resolveOpen(name) else { return fail("open_not_found") }
+                guard let resolved = try resolveOpen(name) else { return fail("open_not_found") }
                 target = resolved
             }
         } catch let error as OpenTarget.LinkError {
             return fail(error.rawValue)
+        } catch let close as ApplicationNames.DidYouMean {
+            // The brain asks the user, or gives its one recovery turn the
+            // name. Private mode sends no guess, not even the shared app:
+            // whether one came back could tell of another app.
+            return fail(targetApp == nil ? "open_not_found: did_you_mean=\(close.name)" : "open_not_found")
         } catch {
             return fail("open_invalid_url")
         }
