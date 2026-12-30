@@ -80,10 +80,15 @@ import Testing
     // Auto-start on with a local brain: the saved endpoint is named again.
     state.autoStartBrain = true
     #expect(state.recipients(includeLive: false) == ["Anthropic via gateway.example.net"])
-    // A remote brain URL is never managed, even with auto-start on.
+    // A remote brain URL is never managed, even with auto-start on: the
+    // company is named without the gateway, and the brain itself is named
+    // with its address (v0.6 names a remote brain in the disclosure).
     state.brainURL = "wss://brain.example.com/v1/session"
     #expect(!state.managedBrain)
-    #expect(state.recipients(includeLive: false) == ["Anthropic"])
+    let named = state.recipients(includeLive: false)
+    #expect(named.first == "Anthropic")
+    #expect(!named.contains("Anthropic via gateway.example.net"))
+    #expect(named.contains(where: { $0.contains("brain.example.com") }))
 }
 
 /// A custom endpoint may need no key of its own: the gateway answers 401 if
