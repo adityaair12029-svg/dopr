@@ -445,6 +445,9 @@ public final class Executor {
     /// a row or cell through Accessibility. Replaceable so tests need no app.
     public var backgroundHit: (pid_t, CGPoint) -> AXNode? = { pid, p in Executor.appForHitTest(pid).elementOrDeepest(at: p) }
     public var axSelect: (AXNode) -> Bool = { $0.selectByAX() }
+    /// Test seam for `axClick`: maps the hit node to one link in a clickable
+    /// ancestor chain without calling the real AX API. Restore in tests.
+    var axClickTarget: (AXNode) -> AXClickTarget = { AXClickTarget($0) }
     /// Asks macOS to bring a process to the front. The accessibility request
     /// is the fallback: macOS may decline `activate` from an app that is not
     /// active itself.
@@ -2057,33 +2060,83 @@ public final class Executor {
     /// wrap images, text and groups (a thumbnail is often 5 levels down).
     static let webLevels = 8
 
+    /// Testable view of one element in the AX click ancestor chain.
+    struct AXClickTarget {
+        var role: String
+        var actions: [String]
+        var summary: [String: String]
+        var node: AXNode?
+        var parent: () -> AXClickTarget?
+        var focus: () -> Bool
+        var press: () -> Bool
+
+        var isText: Bool { AXNode.textRoles.contains(role) }
+
+        init(_ node: AXNode) {
+            self.node = node
+            role = node.role
+            actions = node.actions
+            summary = node.summary
+            parent = { node.parent.map(AXClickTarget.init) }
+            focus = { node.set(kAXFocusedAttribute, kCFBooleanTrue) }
+            press = { node.perform(kAXPressAction) }
+        }
+
+        init(role: String, actions: [String] = [], summary: [String: String] = [:], node: AXNode? = nil,
+             parent: @escaping () -> AXClickTarget? = { nil }, focus: @escaping () -> Bool = { false },
+             press: @escaping () -> Bool = { false })
+        {
+            self.role = role
+            self.actions = actions
+            self.summary = summary
+            self.node = node
+            self.parent = parent
+            self.focus = focus
+            self.press = press
+        }
+    }
+
     /// Press a button-like element, or focus a text element, up from the
     /// hit: 4 levels, or in a page (`web`) 8 levels, where any element with
     /// a press action counts (Chromium gives it to rows, cards and anything
-    /// with a click handler), never past the page itself.
+    /// with a click handler), never past the page itself. Focus and press are
+    /// checked across the whole ancestor chain before any single row/cell
+    /// selection, so a label inside a button in a selectable row presses the
+    /// button, and only otherwise the hit/nearest row is selected once.
     func axClick(_ hit: AXNode, planned: [OSEvent], cursor: CGPoint, web: Bool = false) -> ExecOutcome? {
-        var node: AXNode? = hit
+        var chain: [AXClickTarget] = []
+        var node = axClickTarget(hit)
         for _ in 0..<(web ? Self.webLevels : 4) {
-            guard let n = node, n.role != "AXWebArea" else { break }
+            if node.role == "AXWebArea" { break }
+            chain.append(node)
+            guard let p = node.parent() else { break }
+            node = p
+        }
+        for n in chain {
             if n.isText {
                 let t = clock.now()
-                guard n.set(kAXFocusedAttribute, kCFBooleanTrue) else { return nil }
-                lastFocused = n
+                guard n.focus() else { return nil }
+                if let raw = n.node { lastFocused = raw }
                 var obs = n.summary
-                obs["focused"] = String(AXNode.application(pid: n.pid).focused.map { CFEqual($0.element, n.element) } ?? false)
+                let focused = n.node.map { raw in
+                    String(AXNode.application(pid: raw.pid).focused.map { CFEqual($0.element, raw.element) } ?? false)
+                } ?? "false"
+                obs["focused"] = focused
                 return ExecOutcome(ok: true, via: "ax-focus", postedAt: t, observed: obs, planned: planned, cursor: cursor)
             }
             if web || AXNode.pressRoles.contains(n.role), n.actions.contains(kAXPressAction) {
                 let t = clock.now()
-                guard n.perform(kAXPressAction) else { return nil }
+                guard n.press() else { return nil }
                 return ExecOutcome(ok: true, via: "ax-press", postedAt: t, observed: n.summary, planned: planned, cursor: cursor)
             }
-            // A sidebar or table row has no AXPress: select it (public #1297).
-            let t = clock.now()
-            if axSelect(n) {
-                return ExecOutcome(ok: true, via: "ax-select", postedAt: t, observed: n.summary, planned: planned, cursor: cursor)
-            }
-            node = n.parent
+        }
+        guard let first = chain.first else { return nil }
+        // A sidebar or table row has no AXPress: select the nearest row/cell
+        // (or the hit itself, whose role selectByAX checks) once (public #1297).
+        let target = chain.first { AXNode.selectRoles.contains($0.role) } ?? first
+        let t = clock.now()
+        if axSelect(target.node ?? hit) {
+            return ExecOutcome(ok: true, via: "ax-select", postedAt: t, observed: target.summary, planned: planned, cursor: cursor)
         }
         return nil
     }

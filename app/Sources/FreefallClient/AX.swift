@@ -223,7 +223,6 @@ public struct AXNode: CustomStringConvertible {
         "AXButton", "AXCheckBox", "AXRadioButton", "AXMenuItem", "AXMenuButton", "AXPopUpButton",
         "AXLink", "AXDisclosureTriangle", "AXMenuBarItem", "AXTab",
     ]
-
     /// Rows and cells are selected, not pressed: outline sidebars (System
     /// Settings) and tables whose rows have no AXPress (public #1297).
     public static let selectRoles: Set<String> = ["AXRow", "AXCell"]
