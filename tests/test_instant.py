@@ -204,7 +204,7 @@ def test_kelvin_sign_reads_as_the_ascii_k_it_lowers_to(text, ascii_text):
         ("Next Page", instant.Intent("scroll", pages=1.0)),
         ("Switch To The Previous Tab", instant.Intent("press", keys=("control", "shift", "tab"))),
         ("NEXT TAB", instant.Intent("press", keys=("control", "tab"))),
-        ("Undo That", instant.Intent("press", keys=("control", "z"))),
+        ("Undo That", instant.Intent("press", keys=("control", "z"), undo=True)),
     ],
 )
 def test_ascii_commands_in_any_case_are_unchanged(text, expected):
