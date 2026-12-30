@@ -132,9 +132,10 @@ impl Gate {
             } else {
                 String::new()
             };
-            let data = self
-                .data
-                .unwrap_or("your screen, the text you type and the text of the app you use");
+            let data = self.data.unwrap_or(
+                "your full screen by default (with a live sharing indicator; use --private <app> \
+                     for one app only), the text you type and the text of the app you use",
+            );
             let before_consent = if self.data.is_some() {
                 "No accessibility data is sent before you accept."
             } else {
@@ -279,6 +280,13 @@ mod tests {
             .unwrap();
         assert_eq!(asked.borrow().len(), 1);
         assert!(asked.borrow()[0].contains("to Anthropic"), "{:?}", asked.borrow());
+        assert!(
+            asked.borrow()[0].contains("full screen by default")
+                && asked.borrow()[0].contains("live sharing indicator")
+                && asked.borrow()[0].contains("--private <app>"),
+            "{:?}",
+            asked.borrow()
+        );
         // The same set on a later run: no question.
         g.check(&names(&["Anthropic"]), &mut |l| out.push(l), &mut || {})
             .unwrap();
@@ -329,6 +337,46 @@ mod tests {
         let (mut g, asked) = gate(&path, false, &[]);
         g.check(&[], &mut |_| {}, &mut || {}).unwrap();
         assert!(asked.borrow().is_empty(), "accepted once");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A yes for a run that stayed on this computer does not cover a later
+    /// run whose brain sends the screen to a remote Ollama only it knows of
+    /// (its own FREEFALL_OLLAMA_BASE_URL) or to an Ollama cloud model.
+    #[test]
+    fn a_local_yes_does_not_cover_a_remote_destination() {
+        use crate::disclosure;
+        use crate::protocol::SessionCreated;
+        let created = |provider: &str, screen_local: Option<bool>| SessionCreated {
+            session: "s".into(),
+            brain: "b".into(),
+            missing_key_env: None,
+            provider: Some(provider.into()),
+            decider: Some("local".into()),
+            stt: Some("off".into()),
+            voice_local: Some(false),
+            screen_local,
+            owner_proof: None,
+        };
+        let none = |_: &str| None;
+        let d = dir("class");
+        let path = d.join(FILE);
+        let local = disclosure::recipients(&created("ollama:qwen2.5vl:7b", Some(true)), &none);
+        assert!(local.is_empty());
+        let (mut g, _) = gate(&path, false, &[Some("")]);
+        g.check(&local, &mut |_| {}, &mut || {}).unwrap();
+        for (provider, screen_local) in [
+            ("ollama:qwen2.5vl:7b", Some(false)),
+            ("ollama:qwen2.5vl:7b", None),
+            ("ollama:gemma4:cloud", Some(true)),
+        ] {
+            let remote = disclosure::recipients(&created(provider, screen_local), &none);
+            let (mut g, asked) = gate(&path, false, &[None]);
+            let err = g.check(&remote, &mut |_| {}, &mut || {}).unwrap_err();
+            assert!(err.starts_with("no screen sent"), "{provider}: {err}");
+            assert_eq!(asked.borrow().len(), 1, "{provider} {screen_local:?}: asked again");
+            assert!(asked.borrow()[0].contains("is new"), "{:?}", asked.borrow());
+        }
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -396,6 +444,7 @@ mod tests {
         assert_eq!(idles, 1, "poll the session while waiting for window consent");
         assert!(asked.borrow()[0].contains("accessibility data from the selected window"));
         assert!(asked.borrow()[0].contains("No accessibility data is sent before you accept."));
+        assert!(!asked.borrow()[0].contains("full screen by default"));
         let (window, asked) = gate(&path, false, &[]);
         window
             .window_accessibility()
@@ -405,7 +454,8 @@ mod tests {
         assert!(asked.borrow().is_empty());
         let (mut screen, asked) = gate(&path, false, &[None]);
         assert!(screen.check(&recipients, &mut |_| {}, &mut || {}).is_err());
-        assert!(asked.borrow()[0].contains("your screen"));
+        assert!(asked.borrow()[0].contains("your full screen by default"));
+        assert!(asked.borrow()[0].contains("use --private <app>"));
         std::fs::remove_dir_all(&d).unwrap();
     }
 

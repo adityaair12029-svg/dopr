@@ -138,18 +138,28 @@ struct ShimmerBand: View {
     }
 }
 
-/// Capsule under the buddy: state dot, word, stop button.
+/// Capsule under the buddy: state dot, word, optional whole-screen badge, stop button.
 public struct LabelPill: View {
     public let state: BuddyState
     public let text: String
     public var time: Double = 0
+    public var sharingWholeScreen: Bool = false
     public var onStop: () -> Void
+    /// At least this wide, Stop kept at the trailing edge (BuddyModel.holdWidth).
+    public var minWidth: CGFloat?
 
-    public init(state: BuddyState, text: String, time: Double = 0, onStop: @escaping () -> Void) {
+    public init(state: BuddyState, text: String, time: Double = 0, minWidth: CGFloat? = nil,
+                sharingWholeScreen: Bool = false, onStop: @escaping () -> Void) {
         self.state = state
         self.text = text
         self.time = time
+        self.minWidth = minWidth
+        self.sharingWholeScreen = sharingWholeScreen
         self.onStop = onStop
+    }
+
+    public var showsWholeScreenBadge: Bool {
+        ActivityIndicator.showsWholeScreenBadge(sharingWholeScreen: sharingWholeScreen, state: state)
     }
 
     public var body: some View {
@@ -157,7 +167,23 @@ public struct LabelPill: View {
             Circle().fill(state.dot).frame(width: 6, height: 6)
                 .opacity(state == .listening ? 0.55 + 0.45 * cos(2 * .pi * time / 1.2) : 1)
             labelText
-                .accessibilityLabel("Freefall, \(text)")
+                .accessibilityLabel(showsWholeScreenBadge
+                                    ? "Freefall, \(text). \(ActivityIndicator.wholeScreenAccessibilityLabel)"
+                                    : "Freefall, \(text)")
+            if showsWholeScreenBadge {
+                HStack(spacing: 3) {
+                    Image(systemName: "rectangle.dashed.badge.record")
+                        .font(.system(size: 9, weight: .semibold))
+                    Text(ActivityIndicator.wholeScreenBadge)
+                        .font(Theme.Typography.callout.weight(.semibold))
+                }
+                .foregroundStyle(Theme.Palette.canopy)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(Capsule().fill(Theme.Palette.canopy.opacity(0.14)))
+                .help(ActivityIndicator.wholeScreenAccessibilityLabel)
+                .accessibilityLabel(ActivityIndicator.wholeScreenAccessibilityLabel)
+            }
             // The word, not only an icon: the way out is obvious (Esc twice
             // does the same through onStop).
             Button(action: onStop) {
@@ -176,8 +202,11 @@ public struct LabelPill: View {
                 Color.clear.preference(key: StopFrameKey.self, value: g.frame(in: .named("overlay")))
             })
         }
+        // Its own size always: a held width never squeezes "Stop" to "St…".
+        .fixedSize()
         .padding(.leading, 10)
         .padding(.trailing, 2)
+        .frame(minWidth: minWidth, alignment: .trailing)
         .frame(height: Self.stopHit + 4)
         .floatingSurface(Capsule(), material: .ultraThinMaterial)
         .fixedSize()

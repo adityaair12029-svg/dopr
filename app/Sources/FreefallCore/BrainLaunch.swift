@@ -14,6 +14,11 @@ public enum BrainLaunch {
         public let keyHint: String  // where to get a key, plain words
         /// Replays a fixed script without looking at the screen: dry run only.
         public var scripted: Bool { vendor == "fake" }
+        /// The model the brain runs for `value`: trimmed, or the default when blank.
+        public func resolvedModel(_ value: String?) -> String {
+            let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return trimmed.isEmpty ? defaultModel : trimmed
+        }
     }
 
     /// What a change of provider, model or key does to a running setup.
@@ -42,9 +47,9 @@ public enum BrainLaunch {
 
     public static let providers: [Provider] = [
         Provider(name: "OpenRouter", vendor: "openrouter", keyAccount: "OPENROUTER_API_KEY",
-                 defaultModel: "anthropic/claude-haiku-5.5", keyHint: "One key for many models: openrouter.ai/keys"),
+                 defaultModel: "openai/gpt-6.1-terra", keyHint: "One key for many models: openrouter.ai/keys"),
         Provider(name: "OpenAI", vendor: "openai", keyAccount: "OPENAI_API_KEY",
-                 defaultModel: "gpt-6-luna", keyHint: "platform.openai.com/api-keys"),
+                 defaultModel: "gpt-6.1-terra", keyHint: "platform.openai.com/api-keys"),
         Provider(name: "Anthropic", vendor: "anthropic", keyAccount: "ANTHROPIC_API_KEY",
                  defaultModel: "claude-haiku-5-5", keyHint: "console.anthropic.com/settings/keys"),
         Provider(name: "Gemini", vendor: "gemini", keyAccount: "GEMINI_API_KEY",
@@ -159,6 +164,19 @@ public enum BrainLaunch {
     /// not there to prove itself; it opens no session then.
     public static let ownBrainMissingNote = "The brain Freefall started is not running, so Freefall did not connect. Retry, "
         + "or to use a brain you started yourself, turn off Start the brain automatically in Settings > Brain."
+
+    /// The brain's 1008 close when it refuses Drive from a client that did not
+    /// start it (`server/session.py` `DRIVE_REFUSED`): a brain started by hand
+    /// takes Drive only with `drive_allowed = true` in its own config. The
+    /// brain is there; the popover says this instead of "Not reachable" (public #2862).
+    public static func isDriveRefusal(_ reason: String) -> Bool {
+        reason.hasPrefix("closed by the brain (1008): drive refused:")
+            || reason.hasPrefix("closed (1008): drive refused:")
+    }
+
+    public static let driveRefusedNote = "This brain was started outside Freefall, so it does not take Drive from the app. "
+        + "Background and Dry Run still work. For Drive, quit that brain and turn on Start the brain automatically "
+        + "in Settings > Brain, or set drive_allowed = true in that brain's config and start it again."
 
     /// Constant-time comparison of two proofs.
     public static func proofsMatch(_ a: String, _ b: String) -> Bool {
@@ -295,8 +313,7 @@ public enum BrainLaunch {
     /// "OpenRouter" + "google/gemini-3.1-flash-lite" -> "openrouter:google/gemini-3.1-flash-lite".
     public static func spec(provider name: String, model: String) -> String {
         let p = provider(named: name)
-        let m = model.trimmingCharacters(in: .whitespacesAndNewlines)
-        return "\(p.vendor):\(m.isEmpty ? p.defaultModel : m)"
+        return "\(p.vendor):\(p.resolvedModel(model))"
     }
 
     /// Where a brain URL points. Screen frames go to that machine.
