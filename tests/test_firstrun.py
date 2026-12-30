@@ -469,6 +469,36 @@ def test_serve_explains_a_busy_port_on_any_platform(monkeypatch, capsys):
     assert "port 8799 is in use by another program" in err and "--port 8800" in err
 
 
+def test_serve_names_a_private_folder_problem_instead_of_a_busy_port(monkeypatch, capsys):
+    # A PermissionError has no errno; it must not read as "port in use" on
+    # Linux or macOS, where errno has no WSAEADDRINUSE.
+    import freefall.server as server
+
+    async def refused(*args, **kwargs):
+        raise PermissionError("~/.freefall must be private (0700)")
+
+    monkeypatch.setattr(server, "serve", refused)
+    assert main(["serve", "--port", "8799", "--provider", "fake:demo"]) == 2
+    err = capsys.readouterr().err
+    assert "in use" not in err
+    assert "error: ~/.freefall must be private (0700)" in err
+
+
+def test_serve_lets_other_os_errors_through(monkeypatch):
+    import errno
+
+    import pytest
+
+    import freefall.server as server
+
+    async def broken(*args, **kwargs):
+        raise OSError(errno.EIO, "input/output error")
+
+    monkeypatch.setattr(server, "serve", broken)
+    with pytest.raises(OSError, match="input/output error"):
+        main(["serve", "--port", "8799", "--provider", "fake:demo"])
+
+
 def test_a_port_held_by_another_program_says_so_and_never_listening(monkeypatch, tmp_path, capsys):
     """#1048: Docker Desktop held 8765, and the brain printed "listening" before it failed."""
     import socket
