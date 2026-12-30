@@ -2394,6 +2394,14 @@ public final class ClientSession {
         }
         let target = config.targetApp
         let free = spec.shape == .answer && spec.nums.isEmpty && element == nil
+        if free, let text = spec.text, !text.isEmpty {
+            DispatchQueue.main.async {
+                guard self.generation == ticket else { return }
+                o.model.say(text)
+                done(ExecOutcome(ok: true, via: "overlay"))
+            }
+            return
+        }
         let center = CGPoint(x: place.rect.midX, y: place.rect.midY)
         axWork.async { [weak self] in
             // The window it sits on (it follows that window), and that app's

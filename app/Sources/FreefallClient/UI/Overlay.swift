@@ -142,16 +142,6 @@ struct OverlayRootView: View {
                     .rotationEffect(.degrees(pose.tilt), anchor: UnitPoint(x: 16 / 28, y: 16 / 28))
                     .position(x: tip.x - 3 + 14 + pose.shake, y: tip.y - 3 + 14)
                     .allowsHitTesting(false)
-                if let b = model.bubble {
-                    let flip = center.x + 24 + 240 > size.width
-                    let w: CGFloat = 264, h: CGFloat = 140
-                    // Tail tip sits 16 pt from the body centre (bubble edge 24 pt).
-                    let x = flip ? center.x - 16 - w / 2 : center.x + 16 + w / 2
-                    SpeechBubble(bubble: b, time: pose.time, tailOnLeft: !flip)
-                        .frame(width: w, height: h, alignment: flip ? .trailing : .leading)
-                        .position(x: x, y: center.y)
-                        .allowsHitTesting(false)
-                }
             }
             // Pill: under the body centre, kept inside this screen's visible
             // frame (PillPlacement), on one screen only. A confirmation is
@@ -164,21 +154,26 @@ struct OverlayRootView: View {
                     .background(GeometryReader { g in
                         Color.clear.preference(key: PillFrameKey.self, value: g.frame(in: .named("overlay")))
                     })
-                    .frame(width: 600, height: 60)
+                    .frame(width: 600, height: 280)
                     .position(pillCenter)
             }
-            // Companion off: a task in progress still shows, in a capsule
-            // that stays put next to the front window (ActivityIndicator).
-            if !model.visible, let o = model.capsuleOrigin, CGRect(origin: .zero, size: size).contains(local(o)),
-               model.indicatorKind == .capsule {
-                PillContent(model: model, time: pose.time, control: .capsule)
-                    .fixedSize()
-                    .background(GeometryReader { g in
-                        Color.clear.preference(key: CapsuleFrameKey.self, value: g.frame(in: .named("overlay")))
-                    })
-                    .padding(.leading, local(o).x)
-                    .padding(.top, local(o).y)
+            // Companion off: unified scalloped blue orb + frosted glass pill
+            // anchored cleanly at top-center of the active screen right below
+            // the menu bar, expanding downward when streaming replies.
+            VStack(spacing: 0) {
+                if !model.visible, let o = model.capsuleOrigin, CGRect(origin: .zero, size: size).contains(local(o)),
+                   model.showsOrbCapsule {
+                    PillContent(model: model, time: pose.time, control: .capsule)
+                        .background(GeometryReader { g in
+                            Color.clear.preference(key: CapsuleFrameKey.self, value: g.frame(in: .named("overlay")))
+                        })
+                        .padding(.top, max(12, visible.minY + 10))
+                        .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .top)))
+                }
+                Spacer(minLength: 0)
             }
+            .frame(width: size.width, height: size.height, alignment: .top)
+            .animation(.easeOut(duration: 0.20), value: model.showsOrbCapsule)
         }
         .coordinateSpace(name: "overlay")
         .frame(width: size.width, height: size.height)
@@ -287,7 +282,7 @@ struct PillContent: View {
 
     static func slot(for model: BuddyModel) -> Slot {
         if model.confirm != nil { return .confirm }
-        if model.state != .idle && !model.labelText.isEmpty { return .label }
+        if (model.state != .idle && !model.labelText.isEmpty) || model.bubble != nil { return .label }
         return .empty
     }
 
@@ -306,8 +301,14 @@ struct PillContent: View {
                         }
                 }
             case .label:
-                LabelPill(state: model.state, text: model.labelText, time: time, minWidth: model.holdWidth,
-                          sharingWholeScreen: model.sharingWholeScreen, onStop: { model.onStop?() })
+                OrbPillView(state: model.state, text: model.labelText, bubble: model.bubble,
+                            micLevel: model.micLevel, time: time, minWidth: model.holdWidth,
+                            onStop: {
+                                model.onDismiss?()
+                                model.onStop?()
+                                model.bubble = nil
+                                model.set(state: .idle, text: "")
+                            })
             case .empty:
                 EmptyView()
             }
@@ -554,7 +555,7 @@ public final class OverlayController {
 
     /// Companion off: put the capsule next to the front window, twice a second.
     func placeCapsule(now: Double) {
-        guard !model.visible, model.indicatorKind == .capsule else {
+        guard !model.visible, model.showsOrbCapsule else {
             if model.capsuleOrigin != nil { model.capsuleOrigin = nil }
             // No screen reports the gone capsule's frame any more: drop it
             // here, or the watch would count a capsule nobody sees as shown.

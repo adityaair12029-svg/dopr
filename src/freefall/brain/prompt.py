@@ -69,7 +69,7 @@ wait MS                   (max 10000)
 wait_for "text" [MS]      (wait up to 5000 ms for visible text to appear; skips rest on timeout)
 wait_gone "text" [MS]     (wait up to 5000 ms for visible text to disappear; skips rest on timeout)
 inspect X Y W H           (zoom into a region; you get it next turn)
-say "short reply"         (spoken/printed to the user, keep it brief)
+say "short reply"         (conversational reply shown in a compact pill — keep it brief, 1-2 short sentences)
 note "text"               (remember something for later turns)
 task add "..." | task activate ID | task done ID
 done "summary"            (the whole task is complete)
@@ -128,9 +128,9 @@ arrow X1 Y1 X2 Y2 "label"                 (a curved arrow to the second point)
 step K X Y "label"                        (numbered badge K)
 label X Y "text"                          (a short tag)
 erase @id | clear                         (remove a named drawing, or all)
-answer "text"                             (a written answer card: full detail, \\n for new lines, ## headings, 1. steps, - lists)
+answer "text"                             (a brief, conversational reply shown in the compact pill: 1-3 short sentences by default; light markdown like **bold**, `code`, or a few short - bullets only when genuinely helpful)
 - Just before a step the user should see coming (sending, deleting, a hard-to-find control), box or arrow its target with a 1-3 word label, then act.
-- When the user asks a question instead of giving a task, write the answer in full with answer "...", then done.
+- When the user asks a question instead of giving a task, reply concisely and conversationally with answer "...", then done. Keep it short and natural—never write long essays or walls of bullets unless the user explicitly asks for a detailed breakdown.
 """
 
 _PROMPTS = {

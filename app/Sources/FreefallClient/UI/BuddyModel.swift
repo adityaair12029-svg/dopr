@@ -45,7 +45,7 @@ public final class BuddyModel: ObservableObject {
             if partial { return time > start + Self.partialLimit }  // its line never came
             let typed = min(0.9, 0.022 * Double(text.count))
             let words = Double(text.split(separator: " ").count)
-            return time > start + typed + 3 + 0.04 * words + Theme.Duration.slow
+            return time > start + typed + 5 + 0.12 * words + Theme.Duration.slow
         }
         /// Streamed words with no complete line after this long are gone (a lost connection).
         public static let partialLimit = 30.0
@@ -53,7 +53,7 @@ public final class BuddyModel: ObservableObject {
             guard style == .say, !partial else { return 1 }
             let typed = min(0.9, 0.022 * Double(text.count))
             let words = Double(text.split(separator: " ").count)
-            let fadeStart = start + typed + 3 + 0.04 * words
+            let fadeStart = start + typed + 5 + 0.12 * words
             return time < fadeStart ? 1 : max(0, 1 - (time - fadeStart) / Theme.Duration.slow)
         }
     }
@@ -182,6 +182,12 @@ public final class BuddyModel: ObservableObject {
                                sharingWholeScreen: sharingWholeScreen)
     }
 
+    /// True when the fixed bottom-center orb pill should be shown (companion off):
+    /// active task, confirmation, listening, or inline say/transcript bubble.
+    public var showsOrbCapsule: Bool {
+        indicatorKind == .capsule || (!visible && (state == .listening || bubble != nil))
+    }
+
     /// True while something besides the idle breath is animating: flying,
     /// the mic, a countdown, a bubble, ink, an error shake or a landing
     /// callback. The overlay steps at 60 Hz then and breathes at 12 Hz
@@ -193,10 +199,13 @@ public final class BuddyModel: ObservableObject {
         // to a still pointer doesn't span an entire 12 Hz idle tick.
         if let end = holdUntil, visible, followPointer, end - pose.time <= 0.1 { return true }
         let current = state
-        if current != .idle && current != .listening && current != .paused { return true }
+        if current != .idle { return true }
         return micLevel > Self.quietLevel || bubble != nil || confirm != nil || burstStart != nil || !ink.isEmpty
     }
     public var onStop: (() -> Void)?
+    /// Called before `onStop` when the user clicks Stop/Dismiss on the orb pill
+    /// (e.g. to cancel an active microphone recording without submitting it).
+    public var onDismiss: (() -> Void)?
     public var onConfirm: ((String, Bool) -> Void)?
 
     var flight: Flight?
@@ -240,7 +249,7 @@ public final class BuddyModel: ObservableObject {
         }
         errorStart = s == .error ? Self.now : nil
         if s == .done { burstStart = Self.now }
-        stateReset = (s == .error || s == .done) ? Self.now + 4 : nil
+        stateReset = (s == .error || s == .done || (s == .paused && labelText == "Stopped")) ? Self.now + 4 : nil
         if s != .waiting, let c = confirm {
             // Never drop a pending confirmation silently: the brain is blocked
             // on the reply. Leaving the waiting state answers no.
