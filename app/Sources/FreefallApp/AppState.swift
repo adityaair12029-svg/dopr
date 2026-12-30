@@ -235,6 +235,22 @@ final class AppState: ObservableObject {
     }
     @Published var showBuddy: Bool { didSet { defaults.set(showBuddy, forKey: "showBuddy"); overlay.model.visible = showBuddy } }
     @Published var followCursor: Bool { didSet { defaults.set(followCursor, forKey: "followCursor"); overlay.model.followPointer = followCursor } }
+    /// Press Talk once to start listening and press again to stop (instead of holding).
+    @Published var talkToggleMode: Bool { didSet { defaults.set(talkToggleMode, forKey: "talkToggleMode") } }
+    /// In toggle mode, automatically stop listening and send after a pause of silence.
+    @Published var talkAutoEndSilence: Bool { didSet { defaults.set(talkAutoEndSilence, forKey: "talkAutoEndSilence") } }
+    /// Seconds of quiet after speech before toggle mode auto-sends.
+    @Published var talkSilenceSeconds: Double {
+        didSet {
+            let clamped = min(8.0, max(1.5, (talkSilenceSeconds * 2).rounded() / 2))
+            if clamped != talkSilenceSeconds { talkSilenceSeconds = clamped; return }
+            defaults.set(talkSilenceSeconds, forKey: "talkSilenceSeconds")
+        }
+    }
+    /// Mute macOS system output audio while listening, then restore when done.
+    @Published var muteAudioWhileListening: Bool {
+        didSet { defaults.set(muteAudioWhileListening, forKey: "muteAudioWhileListening") }
+    }
     @Published var speed: Double { didSet { defaults.set(speed, forKey: "speed") } }
     @Published var letModelSeeFreefall: Bool { didSet { defaults.set(letModelSeeFreefall, forKey: "seeFreefall") } }
     /// Settings > Privacy: black out password manager windows in every frame (on by default).
@@ -644,6 +660,11 @@ final class AppState: ObservableObject {
         countdown = min(10, max(1, storedCountdown))
         showBuddy = d.object(forKey: "showBuddy") as? Bool ?? true
         followCursor = d.object(forKey: "followCursor") as? Bool ?? true
+        talkToggleMode = d.object(forKey: "talkToggleMode") as? Bool ?? true
+        talkAutoEndSilence = d.object(forKey: "talkAutoEndSilence") as? Bool ?? true
+        let storedSilence = d.object(forKey: "talkSilenceSeconds") as? Double ?? 3.5
+        talkSilenceSeconds = min(8.0, max(1.5, storedSilence))
+        muteAudioWhileListening = d.object(forKey: "muteAudioWhileListening") as? Bool ?? true
         speed = d.object(forKey: "speed") as? Double ?? 0.5
         letModelSeeFreefall = d.bool(forKey: "seeFreefall")
         hidePasswordManagers = d.object(forKey: "hidePasswordManagers") as? Bool ?? true
@@ -1785,6 +1806,15 @@ final class AppState: ObservableObject {
             DispatchQueue.main.async {
                 guard let self, self.audioGeneration == gen else { return }
                 self.overlay.model.setMicLevel(lv)
+                if !requiresLive && self.talkToggleMode && self.talkAutoEndSilence && self.listening {
+                    let now = self.audioClock()
+                    if lv >= Self.talkSpeechThreshold {
+                        self.talkHeardSpeech = true
+                        self.talkLastSpeechAt = now
+                    } else if self.talkHeardSpeech, now - self.talkLastSpeechAt >= self.talkSilenceSeconds {
+                        self.stopListening()
+                    }
+                }
             }
         }
         // Push to talk sends only to the session it started on; Live follows
@@ -1806,9 +1836,11 @@ final class AppState: ObservableObject {
     }
 
     private func endAudioCapture() {
+        SystemAudioMute.restore()
         stopAudioWatch?()
         stopAudioWatch = nil
         audioWarningShowing = false
+        talkHeardSpeech = false
         audioWatchLock.lock()
         audioGeneration &+= 1
         audioWatch.stop()
@@ -1930,7 +1962,26 @@ final class AppState: ObservableObject {
         overlay.model.set(state: .idle)
     }
 
-    /// Push to talk: hold ⌃Space. In Live mode the mic is already open.
+    /// Speech detection level in `AudioLevel.level` (0...1) for toggle auto-end.
+    private static let talkSpeechThreshold: Double = 0.09
+    private var talkHeardSpeech = false
+    private var talkLastSpeechAt: TimeInterval = 0
+
+    /// Hotkey down for Talk: toggles when `talkToggleMode` is on, holds otherwise.
+    func talkKeyDown() {
+        if talkToggleMode {
+            if listening { stopListening() } else { startListening() }
+        } else {
+            startListening()
+        }
+    }
+
+    /// Hotkey up for Talk: ignored in toggle mode; submits in hold mode.
+    func talkKeyUp() {
+        if !talkToggleMode { stopListening() }
+    }
+
+    /// Push to talk / Toggle talk (⌃Space). In Live mode the mic is already open.
     func startListening() {
         session?.stopSpeaking()  // the talk shortcut silences Freefall at once
         guard !listening, !live else { return }
@@ -1965,6 +2016,9 @@ final class AppState: ObservableObject {
         // file), so the frame does not wait for the microphone to open.
         overlay.model.set(state: .listening)
         overlay.drawNow()
+        talkHeardSpeech = false
+        talkLastSpeechAt = audioClock()
+        if muteAudioWhileListening { SystemAudioMute.muteIfNeeded() }
         mic.deviceID = chosenMicrophone
         beginAudioCapture(requiresLive: false)
         do {

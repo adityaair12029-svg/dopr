@@ -334,3 +334,95 @@ public struct MicrophoneAudioWatch: Equatable, Sendable {
         return true
     }
 }
+
+/// Temporarily mutes the macOS default audio output device while Freefall is
+/// listening, and restores the exact prior state when listening ends.
+public enum SystemAudioMute {
+    private static let lock = NSLock()
+    private static var saved: (device: AudioObjectID, channels: [UInt32])?
+
+    /// Mutes the current default output device if it is not already muted.
+    public static func muteIfNeeded() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard saved == nil else { return }
+        guard let device = defaultOutputDevice() else { return }
+        let channels = muteChannels(for: device)
+        guard !channels.isEmpty else { return }
+        // Only mute if at least one channel is currently unmuted.
+        guard channels.contains(where: { getMute(device: device, channel: $0) == false }) else { return }
+        var muted: [UInt32] = []
+        for ch in channels where setMute(device: device, channel: ch, muted: true) {
+            muted.append(ch)
+        }
+        if !muted.isEmpty {
+            saved = (device: device, channels: muted)
+        }
+    }
+
+    /// Restores the output device if `muteIfNeeded()` muted it.
+    public static func restore() {
+        lock.lock()
+        let entry = saved
+        saved = nil
+        lock.unlock()
+        guard let entry else { return }
+        for ch in entry.channels {
+            _ = setMute(device: entry.device, channel: ch, muted: false)
+        }
+    }
+
+    private static func defaultOutputDevice() -> AudioObjectID? {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var device = AudioObjectID(0)
+        var size = UInt32(MemoryLayout<AudioObjectID>.size)
+        let status = AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &device)
+        return status == noErr && device != kAudioObjectUnknown ? device : nil
+    }
+
+    private static func muteChannels(for device: AudioObjectID) -> [UInt32] {
+        if isMuteSettable(device: device, channel: kAudioObjectPropertyElementMain) {
+            return [kAudioObjectPropertyElementMain]
+        }
+        let stereo: [UInt32] = [1, 2].filter { isMuteSettable(device: device, channel: $0) }
+        return stereo
+    }
+
+    private static func isMuteSettable(device: AudioObjectID, channel: UInt32) -> Bool {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyMute,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: channel
+        )
+        guard AudioObjectHasProperty(device, &addr) else { return false }
+        var settable: DarwinBoolean = false
+        return AudioObjectIsPropertySettable(device, &addr, &settable) == noErr && settable.boolValue
+    }
+
+    private static func getMute(device: AudioObjectID, channel: UInt32) -> Bool? {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyMute,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: channel
+        )
+        var value: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        let status = AudioObjectGetPropertyData(device, &addr, 0, nil, &size, &value)
+        return status == noErr ? value != 0 : nil
+    }
+
+    private static func setMute(device: AudioObjectID, channel: UInt32, muted: Bool) -> Bool {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyMute,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: channel
+        )
+        var value: UInt32 = muted ? 1 : 0
+        let size = UInt32(MemoryLayout<UInt32>.size)
+        return AudioObjectSetPropertyData(device, &addr, 0, nil, size, &value) == noErr
+    }
+}
