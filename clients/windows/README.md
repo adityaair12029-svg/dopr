@@ -39,6 +39,13 @@ everyday name, `open "Calculator"` for `CalculatorApp`) answers
 `already-open` while that process runs, instead of a refusal.
 Esc twice stops everything.
 
+With the MSI client and a matching brain, a request that needs a missing
+planner API key stops before the screen-sharing prompt or the first capture.
+Follow the setup or restart instructions in the message. Instant commands
+such as `scroll down` still work without that key and follow the usual consent
+rules. Older brains and standalone clients without the bundled Python keep
+the task-time check.
+
 Command results and replies go to stdout. The exit status is 0 when the task
 is done, when you stopped it with Esc twice, or when there was no `--text`
 (a connection check); 1 when the brain stopped the task, `--seconds` ran out

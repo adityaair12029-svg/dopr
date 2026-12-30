@@ -284,6 +284,7 @@ fn xvfb_end_to_end() {
             user_events: freefall_linux::user_monitor(monitor),
             // Xvfb: a virtual screen, nothing of this computer.
             consent: None,
+            is_instant: None,
             owner_token: None,
             window_changed: real.window_changed,
         };

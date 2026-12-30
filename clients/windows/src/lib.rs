@@ -158,6 +158,10 @@ fn real(a: &Args, owner_token: Option<String>, mut output: impl FnMut(String)) -
         user_events: Box::new(move || monitor.drain()),
         // What is shared, printed once the user said yes.
         consent: Some(Gate::terminal(a.yes).sharing(disclosure(a))),
+        is_instant: std::env::current_exe()
+            .ok()
+            .and_then(|exe| brain::bundled_python(&exe))
+            .map(brain::instant_check),
         owner_token,
         window_changed: None,
     };
@@ -170,6 +174,7 @@ fn real(a: &Args, owner_token: Option<String>, _: impl FnMut(String)) -> Result<
         target: FAKE_TARGET,
         user_events: Box::new(Vec::new),
         consent: Some(Gate::terminal(a.yes)),
+        is_instant: None,
         owner_token,
         window_changed: None,
     };
