@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import re
 from importlib.util import find_spec
 from time import monotonic
 from typing import Any, AsyncIterator, Callable
-from weakref import WeakKeyDictionary
+from weakref import WeakKeyDictionary, ref
 
 import httpx
 
@@ -75,10 +76,78 @@ def client(base_url: str = "") -> httpx.AsyncClient:
             limits=LIMITS,
             http2=find_spec("h2") is not None,
         )
+        _count_calls(c)
         _clients[base_url] = (loop, c)
     else:
         c = entry[1]
     return c
+
+
+# How a call ends on a connection that died without a word. A failed connect
+# is not here: it was already a new connection, so the pool is not to blame.
+DEAD_CONNECTION = (httpx.ReadTimeout, httpx.WriteTimeout, httpx.ReadError, httpx.WriteError)
+
+# client -> the calls running on it, so that a retired one is closed after the last.
+_running: WeakKeyDictionary[httpx.AsyncClient, int] = WeakKeyDictionary()
+
+
+class _Body(httpx.AsyncByteStream):
+    """A streamed reply's body; closing it ends the call."""
+
+    def __init__(self, body: Any, c: httpx.AsyncClient):
+        self.body, self.client = body, c
+
+    def __aiter__(self) -> AsyncIterator[bytes]:
+        return self.body.__aiter__()
+
+    async def aclose(self) -> None:
+        try:
+            await self.body.aclose()
+        finally:
+            await _ended(self.client)
+
+
+def _count_calls(c: httpx.AsyncClient) -> None:
+    """Every httpx call goes through `send`; a streamed one runs until its body is closed."""
+    alive = ref(c)  # not `c`: a dropped client is freed at once, without a cycle
+
+    async def counted(request: httpx.Request, **kw: Any) -> httpx.Response:
+        c = alive()
+        assert c is not None  # its caller holds it
+        _running[c] = _running.get(c, 0) + 1
+        try:
+            resp = await type(c).send(c, request, **kw)
+        except BaseException:
+            await _ended(c)
+            raise
+        if resp.is_closed:
+            await _ended(c)
+        else:
+            resp.stream = _Body(resp.stream, c)
+        return resp
+
+    c.send = counted  # type: ignore[method-assign]
+
+
+async def _ended(c: httpx.AsyncClient) -> None:
+    _running[c] -= 1
+    await _close_if_unused(c)
+
+
+async def _close_if_unused(c: httpx.AsyncClient) -> None:
+    if not _running.get(c) and all(known is not c for _, known in _clients.values()):
+        with contextlib.suppress(Exception):  # never in place of the call's own reply or error
+            await c.aclose()
+
+
+async def retire(c: httpx.AsyncClient) -> None:
+    """After DEAD_CONNECTION on `c`: the next call gets a new client. A
+    network change or sleep kills every pooled connection without a word, and
+    each one taken from the pool would cost another full read timeout. Calls
+    still running on `c` go on; it is closed when the last one ends."""
+    for key in [k for k, (_, known) in _clients.items() if known is c]:
+        del _clients[key]
+    await _close_if_unused(c)
 
 
 async def warm(base_url: str) -> bool:
@@ -283,7 +352,11 @@ async def sse_json(
     the last one yielded, and the caller may stop there (the rest of the body
     is read in the background, finish_later)."""
     c = client(base_url or _origin(url))
-    resp = await c.send(c.build_request("POST", url, headers=headers, json=payload), stream=True)
+    try:
+        resp = await c.send(c.build_request("POST", url, headers=headers, json=payload), stream=True)
+    except DEAD_CONNECTION:
+        await retire(c)
+        raise
     handed_off = False
     try:
         if timing:
@@ -332,6 +405,9 @@ async def sse_json(
                     yield event
                     return
                 yield event
+    except DEAD_CONNECTION:
+        await retire(c)
+        raise
     finally:
         if not handed_off:
             await resp.aclose()

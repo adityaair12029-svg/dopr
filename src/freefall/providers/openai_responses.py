@@ -73,6 +73,8 @@ class OpenAIResponses:
         try:
             response = await c.send(request, stream=True)
         except httpx.HTTPError as exc:
+            if isinstance(exc, _http.DEAD_CONNECTION):
+                await _http.retire(c)
             # Only the exception type: its text carries the endpoint URL.
             raise ProviderError(f"OpenAI Responses: {type(exc).__name__}") from None
         handed_off = False
@@ -155,6 +157,8 @@ class OpenAIResponses:
                 raise ProviderError(f"{host} sent no stream events (reply type {kind})")
             raise ProviderError("Responses stream ended prematurely")
         except httpx.HTTPError as exc:
+            if isinstance(exc, _http.DEAD_CONNECTION):
+                await _http.retire(c)
             raise ProviderError(f"OpenAI Responses: {type(exc).__name__}") from None
         finally:
             if not handed_off:
