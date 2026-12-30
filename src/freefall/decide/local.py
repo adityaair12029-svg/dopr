@@ -238,7 +238,7 @@ _INVISIBLE = re.compile(
 # Cyrillic and Greek letters drawn like Latin ones: "Ѕеnd" (Cyrillic Ѕ, е)
 # reads as Send. Applied to a second copy only, so Russian words still match
 # as Russian.
-_LOOKALIKES = str.maketrans(
+_CYRILLIC_GREEK = str.maketrans(
     {
         "а": "a",
         "в": "b",
@@ -279,6 +279,53 @@ _LOOKALIKES = str.maketrans(
         "ϳ": "j",
     }
 )
+# The Cyrillic and Greek table plus the Latin-block letters. `readings` and
+# `risky` read the text with each table, never with this one alone: an
+# exempting phrase (show password, git checkout, payment methods) can be
+# completed by a Latin-block fold, so a reading with the first table keeps
+# every ask the Cyrillic and Greek table gave on its own, and this one only
+# adds to it.
+_LOOKALIKES = _CYRILLIC_GREEK | str.maketrans(
+    {
+        # Latin-block letters drawn as plain ASCII ones. The Cyrillic and
+        # Greek twins of these shapes are above, so without these a
+        # spoofing is only a matter of picking the Latin spelling: "pɑssword"
+        # read as neither a risk word nor a sensitive field, while
+        # "pаssword" with the Cyrillic glyph read as both. gate.fast_name_ok
+        # refuses a name that mixes Latin with Cyrillic, and these are
+        # Latin by name, so they went through the script check untouched.
+        "ɑ": "a",
+        "ɡ": "g",
+        "ɩ": "i",
+        "ı": "i",
+        "ȷ": "j",
+        "ɛ": "e",
+        "ɔ": "o",
+        # Small capitals, which read as the capital letters they copy.
+        "ᴀ": "a",
+        "ʙ": "b",
+        "ᴄ": "c",
+        "ᴅ": "d",
+        "ᴇ": "e",
+        "ɢ": "g",
+        "ʜ": "h",
+        "ɪ": "i",
+        "ᴊ": "j",
+        "ᴋ": "k",
+        "ʟ": "l",
+        "ᴍ": "m",
+        "ɴ": "n",
+        "ᴏ": "o",
+        "ᴘ": "p",
+        "ʀ": "r",
+        "ᴛ": "t",
+        "ᴜ": "u",
+        "ᴠ": "v",
+        "ᴡ": "w",
+        "ʏ": "y",
+        "ᴢ": "z",
+    }
+)
 
 
 def normalize(text: str) -> str:
@@ -303,11 +350,19 @@ _MARKED_SAFE = re.compile(r"\bpagó\b")
 
 
 def readings(text: str) -> list[str]:
-    """`text` the four ways `risky` reads it: normalized, without combining
-    marks, and both with Cyrillic and Greek lookalike letters taken as Latin."""
+    """`text` the six ways `risky` reads it: normalized, without combining
+    marks, both with Cyrillic and Greek lookalike letters taken as Latin, and
+    both with those and the Latin-block lookalikes taken as Latin."""
     n = normalize(text)
     s = strip_marks(n)
-    return [n, s, n.translate(_LOOKALIKES), s.translate(_LOOKALIKES)]
+    return [
+        n,
+        s,
+        n.translate(_CYRILLIC_GREEK),
+        s.translate(_CYRILLIC_GREEK),
+        n.translate(_LOOKALIKES),
+        s.translate(_LOOKALIKES),
+    ]
 
 
 def _match(text: str, hinglish: bool = True) -> bool:
@@ -346,9 +401,10 @@ def names_bin(text: str, whole: bool) -> bool:
 
 
 def risky(text: str, hinglish: bool = True) -> bool:
-    """A risk word in `text`, after `normalize`, read four ways: as is,
-    without combining marks (SUBMİT), and both with Cyrillic and Greek
-    lookalike letters taken as the Latin ones they imitate. The marks are
+    """A risk word in `text`, after `normalize`, read six ways: as is and
+    without combining marks (SUBMİT), each also with Cyrillic and Greek
+    lookalike letters taken as the Latin ones they imitate, and with those
+    plus the Latin-block lookalikes. The marks are
     stripped from a copy only: the accented words in the lists (eliminación)
     and Devanagari vowel signs need them.
 
@@ -359,7 +415,7 @@ def risky(text: str, hinglish: bool = True) -> bool:
     `hinglish=False`: without the Latin-script Hindi verbs (RISKY_HINGLISH)."""
     n = normalize(text).replace("_", " ")
     for t in (n, strip_marks(_MARKED_SAFE.sub(" ", n))):
-        if _match(t, hinglish) or _match(t.translate(_LOOKALIKES), hinglish):
+        if any(_match(u, hinglish) for u in (t, t.translate(_CYRILLIC_GREEK), t.translate(_LOOKALIKES))):
             return True
     return False
 
