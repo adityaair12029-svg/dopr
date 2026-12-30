@@ -50,6 +50,7 @@ REQUIRED_FILES = (
     "bin\\freefall.exe",
     "bin\\freefall-brain.exe",
     "bin\\freefall-windows.exe",
+    "bin\\freefall-tray.exe",
     "brain\\python\\python.exe",
     "LICENSE.txt",
 )

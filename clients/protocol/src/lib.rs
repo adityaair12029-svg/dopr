@@ -116,8 +116,12 @@ pub const BRAIN_TO_CLIENT: [&str; 20] = [
     ev::AX_QUERY,
 ];
 
-/// Capabilities this skeleton implements. `live` and `voice.out` come later.
+/// Capabilities every session of these clients implements.
 pub const CAPABILITIES: [&str; 2] = ["ax.query", "ax.elements"];
+/// Sent by a session that streams Live (screen and microphone).
+pub const CAP_LIVE: &str = "live";
+/// Sent by a session that plays the Live model's voice (`voice_out` frames).
+pub const CAP_VOICE_OUT: &str = "voice.out";
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "kebab-case")]
@@ -174,8 +178,11 @@ pub fn platform_of(client_name: &str) -> Option<&'static str> {
     }
 }
 
+/// `data` is a JSON value until an incoming event's type is known. An
+/// outgoing one holds its payload itself, so a full element table is
+/// written once, not first copied into a tree.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub struct Envelope {
+pub struct Envelope<D = Value> {
     #[serde(rename = "type")]
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -184,7 +191,17 @@ pub struct Envelope {
     pub session: Option<String>,
     #[serde(default)]
     pub ts: f64,
-    pub data: Value,
+    pub data: D,
+}
+
+impl Envelope {
+    /// serde also reads a struct from an array; the wire schema says object.
+    pub(crate) fn parse(text: &str) -> Result<Envelope, String> {
+        if !text.trim_start().starts_with('{') {
+            return Err("bad envelope: expected an object".into());
+        }
+        serde_json::from_str(text).map_err(|e| format!("bad envelope: {e}"))
+    }
 }
 
 // ------------------------------------------------------------------ client -> brain
@@ -329,6 +346,10 @@ pub struct AxElement {
     /// safety gate; omitted outside a dialog.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dialog: Option<String>,
+    /// The top-level window it is in, known to the client that read it only:
+    /// a numbered line stays in the window it was planned for.
+    #[serde(skip)]
+    pub window: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -384,6 +405,10 @@ pub struct AxResult {
     pub query_id: String,
     pub app: Option<String>,
     pub elements: Vec<AxElement>,
+    /// The read failed or left something out: a control that is not in
+    /// `elements` is unknown, not absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
     /// Private capture mask, one `[x, y, width, height]` per target window in frame pixels.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub windows: Option<Vec<[u32; 4]>>,
@@ -519,10 +544,44 @@ pub struct TaskUpdated {
     pub task_id: Value,
     pub state: String,
     pub title: String,
+    /// What the model noted about it: a list of texts, or one text.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub notes: Value,
     /// "user" for a task the user started, "model" for one the model added.
     /// Missing from older brains.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct LiveState {
+    pub on: bool,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub fps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_rate: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct LiveTranscript {
+    pub role: String,
+    pub text: String,
+    #[serde(default, rename = "final", skip_serializing_if = "Option::is_none")]
+    pub is_final: Option<bool>,
+}
+
+/// `live.start`: the Live model to use (None: the brain's choice) and
+/// whether to play its voice (opt-in).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+pub struct LiveStart {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speak: Option<bool>,
 }
 
 /// A decoded brain event. Events this skeleton does not act on stay `Other`.
@@ -536,12 +595,17 @@ pub enum BrainEvent {
     Error(ErrorEvent),
     AxQuery(AxQuery),
     TaskUpdated(TaskUpdated),
+    LiveState(LiveState),
+    LiveTranscript(LiveTranscript),
     Other(String),
 }
 
 impl BrainEvent {
     pub fn parse(text: &str) -> Result<BrainEvent, String> {
-        let env: Envelope = serde_json::from_str(text).map_err(|e| format!("bad envelope: {e}"))?;
+        let env = Envelope::parse(text)?;
+        if !env.data.is_object() && BRAIN_TO_CLIENT.contains(&env.kind.as_str()) {
+            return Err(format!("bad {} data: expected an object", env.kind));
+        }
         fn data<T: serde::de::DeserializeOwned>(env: &Envelope) -> Result<T, String> {
             serde_json::from_value(env.data.clone()).map_err(|e| format!("bad {} data: {e}", env.kind))
         }
@@ -564,6 +628,8 @@ impl BrainEvent {
             ev::ERROR => BrainEvent::Error(data(&env)?),
             ev::AX_QUERY => BrainEvent::AxQuery(data(&env)?),
             ev::TASK_UPDATED => BrainEvent::TaskUpdated(data(&env)?),
+            ev::LIVE_STATE => BrainEvent::LiveState(data(&env)?),
+            ev::LIVE_TRANSCRIPT => BrainEvent::LiveTranscript(data(&env)?),
             other if BRAIN_TO_CLIENT.contains(&other) => BrainEvent::Other(other.to_string()),
             other => return Err(format!("unknown event {other}")),
         })
@@ -577,7 +643,7 @@ pub fn encode(kind: &str, session: Option<&str>, ts: f64, id: u64, data: &impl S
         id: Some(format!("evt_{id:016x}")),
         session: session.map(str::to_string),
         ts,
-        data: serde_json::to_value(data).expect("payload serializes"),
+        data,
     };
     serde_json::to_string(&env).expect("envelope serializes")
 }
@@ -630,6 +696,32 @@ mod tests {
         assert_eq!(
             BrainEvent::parse(r#"{"type":"model.call","data":{"source":"planner","images":1}}"#).unwrap(),
             BrainEvent::Other("model.call".into())
+        );
+    }
+
+    #[test]
+    fn parses_live_state_and_transcripts() {
+        let on = r#"{"type":"live.state","data":{"on":true,"provider":"fake-live","fps":1,"audio_rate":24000}}"#;
+        match BrainEvent::parse(on).unwrap() {
+            BrainEvent::LiveState(s) => assert!(s.on && s.fps == Some(1.0) && s.audio_rate == Some(24000)),
+            other => panic!("{other:?}"),
+        }
+        let off = r#"{"type":"live.state","data":{"on":false,"provider":"x","error":"no key"}}"#;
+        assert!(
+            matches!(BrainEvent::parse(off).unwrap(), BrainEvent::LiveState(s) if s.error.as_deref() == Some("no key"))
+        );
+        let t = r#"{"type":"live.transcript","data":{"role":"agent","text":"Opening","final":true}}"#;
+        match BrainEvent::parse(t).unwrap() {
+            BrainEvent::LiveTranscript(t) => assert!(t.role == "agent" && t.is_final == Some(true)),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            serde_json::to_value(LiveStart {
+                provider: None,
+                speak: Some(true)
+            })
+            .unwrap(),
+            serde_json::json!({"speak": true})
         );
     }
 

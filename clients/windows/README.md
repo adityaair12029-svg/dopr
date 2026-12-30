@@ -5,14 +5,41 @@ backends. One binary, `freefall-windows`, talks to the brain over the loopback
 WebSocket like the macOS app does.
 
 ```
-freefall-windows [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
-                 [--mode dry-run|background|guide] [--private APP] [--seconds N]
+freefall-windows [--brain ws://127.0.0.1:8765/v1/session]
+                 [--text "..." | --voice | --voice-file WAV | --live [--live-provider SPEC] [--speak]]
+                 [--mode dry-run|background|guide|drive --drive-consent]
+                 [--private APP | --display N] [--seconds N] [--confirm ask|deny] [--yes]
+freefall-windows --list-displays # the numbers --display takes, with the monitors' names
 freefall-windows --fake ...      # fake backends, any OS: nothing captured or touched
 ```
 
+- **Push to talk** (`--voice`): the default microphone (WASAPI, PCM16 24 kHz
+  mono) streams to the brain until Enter; the brain transcribes it (a hosted
+  speech-to-text you named, or a model on this computer such as
+  `whisper:small`, `freefall speech-model install whisper:small`) and starts
+  the task, printed as `task: ...`. `--voice-file` sends a WAV instead. A
+  spoken "stop" stops like Esc twice.
+- **Live** (`--live`): the screen and the microphone stream to the Live model
+  (`--live-provider`, e.g. `gemini-live:gemini-live-1`; it needs its key),
+  which talks back (`you:` and `live:` lines, its voice on the speaker with
+  `--speak`) and acts through the same commands as a task, until Enter, Esc
+  twice or `--seconds`.
+- **Drive** (`--mode drive --drive-consent`): real clicks and keys with
+  `SendInput`; the flag is the user's yes for this run (the tray asks in a
+  dialog of its own). A brain gives Drive only to the app that started it
+  (owner token) or when its config sets `drive_allowed`. `open` lines launch
+  apps, folders and web addresses through the shell, in Drive only.
+- **Confirmations** (`--confirm ask`): each `confirm.request` is printed as a
+  `confirm-request: ...` line and only a `yes` line on stdin approves it;
+  silence until the countdown denies. Without the flag every one is denied.
+
 Dry-run is the default. Full screen is the default capture scope; `--private
 APP` (the executable name, e.g. `notepad`) binds the session to the topmost
-running instance of that app (pid plus process creation time). Background
+running instance of that app (pid plus process creation time). It also takes
+the usual name of a common app whose executable has another one (`Word`,
+`Calculator`), the full path of one copy, and `pid:N` for one of two copies
+that run (`pid:N:start`, as the desktop app writes it, only while it is still
+the same program); the brain is told the executable's name, never the folder. Background
 mode needs `--private APP`: it only acts on the bound app, and a full-screen
 session binds none. The client prints what it shares before the first
 frame, and Windows draws its yellow capture border around it while the run
@@ -21,7 +48,9 @@ programs, so the agent could see or type into the wrong one. Start a shell in
 a console window of its own (`conhost.exe powershell`) and name the shell.
 A Store app is found by its own executable (`Notepad`, `CalculatorApp`), not by
 ApplicationFrameHost, which draws every Store app's frame:
-`--private ApplicationFrameHost` is refused for that reason. When no window
+`--private ApplicationFrameHost` is refused for that reason. `--private
+explorer` shares folder windows only, never the desktop or the taskbar, and
+is refused while no folder is open. When no window
 matches, the error lists the visible windows it considered (title, executable
 file name, and why each did not count); titles can name your files, so edit
 them before sharing that list.
@@ -55,36 +84,67 @@ session:
 $env:CARGO_TARGET_DIR = "C:\ft"
 ```
 
+## The tray app
+
+`freefall-tray` (Start menu: "Freefall (tray)") puts Freefall in the
+notification area, like the Mac menu bar app: a task window (task, mode,
+Private app, Run and Stop, a log) and Settings (the planner as
+`vendor:model`, and its API key, kept in Windows Credential Manager under
+`Freefall/<KEY_ENV>`, never in a file). It starts one brain with an owner
+token and runs each task with `freefall-windows` next to it, so consent,
+the disclosure, Private mode, Esc twice and the owner proof are the client's.
+Before a task it runs a connection check and asks, in a dialog, with the
+hosted services the brain named. Talk (or Ctrl+Alt+Space) records until it
+is pressed again; Live runs until it is pressed again; Drive asks in a
+warning dialog of its own every time; each confirmation the brain asks for
+becomes a Yes/No dialog (No is the default). Settings also hold the Live
+model and its key, and the speech-to-text for Talk. Plain Win32 through
+the pinned `windows` crate; decisions in `src/tray.rs`. From a source
+checkout, set `FREEFALL_PYTHON` to a Python with the brain installed
+(`scripts\windows\dev.ps1 setup`, then `.venv\Scripts\python.exe`).
+
 ## What each part does
 
 | Part | Windows API | Decisions (tested on any OS) |
 |---|---|---|
 | Process identity, window list | `OpenProcess` + `GetProcessTimes` (exited processes refused), `EnumWindows`, `IsWindowVisible`, `IsIconic`, `DWMWA_CLOAKED`, `DWMWA_EXTENDED_FRAME_BOUNDS` | `winlist.rs` |
 | Capture, full screen | Windows.Graphics.Capture monitor item, D3D11 staging readback, WIC JPEG | `frame.rs` (crop, fit the longer edge to 1920) |
-| Capture, Private mode | one capture item per top-level window of the target, composited on black; no window or a failed window capture means no frame; `Frame.owner` is the target; a window that grows past its capture gets a new one at the new size, started after the old one is closed (Windows 10 sends nothing to a second capture of the same window); until the new one sends its first frame the old cut-off picture is not used: if it does not start or sends nothing in 2 s, the grab fails and the next one opens a fresh capture | `frame.rs` (composite), `winlist.rs` (paint order) |
+| Capture, Private mode | one capture item per top-level window of the target, composited on black; no window or a failed window capture means no frame; a menu, list or dialog Windows refuses a capture item for (0x80070057) is drawn by `PrintWindow` into a bitmap of its own, unless its app keeps it out of pictures (`GetWindowDisplayAffinity`), it is drawn at another scale than it is shown, or it does not answer: then it is black; `Frame.owner` is the target; a window that grows past its capture gets a new one at the new size, started after the old one is closed (Windows 10 sends nothing to a second capture of the same window); until the new one sends its first frame the old cut-off picture is not used: if it does not start or sends nothing in 2 s, the grab fails and the next one opens a fresh capture | `frame.rs` (composite), `winlist.rs` (paint order) |
 | Accessibility | `IUIAutomation`, `ElementFromHandleBuildCache` on the target's windows, one cache request (control view, subtree) | `uia.rs` (`to_ax`, rect mapping, re-locating an element) |
-| Password manager windows (desktop apps) | The visible part blacked out of every frame before JPEG, full screen and Private mode: windows whose app image (QueryFullProcessImageNameW) is 1Password, Bitwarden, KeePassXC, KeePass, Dashlane, LastPass, Proton Pass or CredentialUIBroker, and Explorer's window titled exactly "Credential Manager"; a window above covers it unless it is layered, click-through (WS_EX_LAYERED, WS_EX_TRANSPARENT) or left out of capture (GetWindowDisplayAffinity); the list is read before and after each grab; `--show-password-managers` turns it off | `winlist.rs` (`password_manager_rects`), `win/capture.rs` |
+| Password manager windows (desktop apps) | The visible part blacked out of every frame before JPEG, full screen and Private mode: windows whose app image (QueryFullProcessImageNameW) is 1Password, Bitwarden, KeePassXC, KeePass, Dashlane, LastPass, Proton Pass, Keeper, Enpass, NordPass, Password Safe or CredentialUIBroker, and Explorer's window titled exactly "Credential Manager"; a window above covers it unless it is layered, click-through (WS_EX_LAYERED, WS_EX_TRANSPARENT) or left out of capture (GetWindowDisplayAffinity); the list is read before and after each grab; `--show-password-managers` turns it off | `winlist.rs` (`password_manager_rects`), `win/capture.rs` |
+| Password fields in the picture | Blacked out of every frame before JPEG, full screen and Private mode: elements UI Automation reports as `IsPassword` (bounds only, `FindAllBuildCache` on each window in the picture) and edit boxes with `ES_PASSWORD`, the one with the keyboard covers its whole window when the app gives no bounds. The window in front is asked after each grab, and before it too when it answers within 50 ms. A window behind is asked at most once a second, so a field that moves there in between can show. A window nobody asked yet is black; one that gave no answer (2 s, or a refusal) is left alone for 10 s and keeps the fields known before, or is sent as it is when none are known, which the log says once. No UI Automation: the same, tried again every 10 s. No list of the windows: no frame | `secrets.rs`, `win/secrets.rs` |
 | Secure fields | `IsPassword` cached; the value is never in the cache request and is read afterwards for plain fields only, never for a password field or under one; a password field is never acted on by element | `uia.rs` (`reads_value`, `plan_act`) |
-| Act, background | `InvokePattern`, `TogglePattern`, `SelectionItemPattern`, `ExpandCollapsePattern`, `ValuePattern.SetValue`, `SetFocus`; raw lines as messages posted to the target's own windows (`WindowFromPoint` checked against the target; keys go to the target thread's focus or caret window, and a focus, caret or active window of another process (a WebView2 or browser embed) refuses the line with `off_target_window`; with neither, the window of the last `click` or `double` line (a drag, hold or scroll never sets it) or a unique visible writable `Edit`/`RichEdit*` child such as Windows 11 Notepad's `RichEditD2DPT`, never guessing across multiple fields; a window beyond focus and caret that is, holds or may be a password field (`ES_PASSWORD` on any edit by its real class, so WinForms and VCL too, or UIA `IsPassword` on it or inside it; unreadable counts as one) refuses the line rather than sending it to another field, and a click on the top window itself or on a window that is gone falls back to the active window (UIA calls time out after 2 s, and a hung app counts as unreadable); plain text typing is read back through UIA `TextPattern`/`ValuePattern` afterwards, never from a password field or one under it: text that changed in any way counts as delivered (autocomplete, autocorrect, a length limit), and only a field left unchanged for 1 s, and still unchanged 300 ms after its UI thread answers a message, fails with `type_not_delivered` (a thread that does not answer within 2 s is not checked)). The pointer never moves. Shortcuts with modifiers need drive mode. | `uia.rs` (`plan_act`), `background.rs` (`verify_typed`), `winlist.rs` (`background_key_target`) |
-| Act, drive | `SendInput`, every record tagged `EVENT_TAG` in `dwExtraInfo`; typed text goes one character per call with a 15 ms pause at every length (one burst lost and repeated characters in Windows 11 Notepad, and squeezing long lines down to 6 ms still corrupted 2,000-character runs, public #939); the brain refuses a Drive `type` line over 1,000 characters (about 15 s) and tells the model to split it; before each character after the first, a user key or button press, a scroll, lost hooks, a held modifier or another window in front stops the line and lets go of held keys; refused while the user holds left or right Shift, Ctrl, Alt or Win (keys the agent holds itself are left out); in Private mode every point and press must be on the target's window and keys go out only while it is in front; punctuation through `VkKeyScanExW` on the foreground layout | `keys.rs` (`drive`, `pace_typing`, `modifier_guard`, `require_on_target`) |
+| Act, background | `InvokePattern`, `TogglePattern`, `SelectionItemPattern`, `ExpandCollapsePattern`, `ValuePattern.SetValue`, `SetFocus`; raw lines as messages posted to the target's own windows (`WindowFromPoint` checked against the target; under another app's window the target's own topmost window at that point; where the app ignores mouse messages, as Settings and other XAML apps do, the control at the point through UI Automation, or a `background_click` refusal; a drag is refused; keys stay in the main window the task last acted in, or a new one of the app that took the keyboard, and go to the target thread's focus or caret window, and a focus, caret or active window of another process (a WebView2 or browser embed) refuses the line with `off_target_window`; with neither, the window of the last `click` or `double` line (a drag, hold or scroll never sets it) or a unique visible writable `Edit`/`RichEdit*` child such as Windows 11 Notepad's `RichEditD2DPT`, never guessing across multiple fields; a window beyond focus and caret that is, holds or may be a password field (`ES_PASSWORD` on any edit by its real class, so WinForms and VCL too, or UIA `IsPassword` on it or inside it; unreadable counts as one) refuses the line rather than sending it to another field, and a click on the top window itself or on a window that is gone falls back to the active window (UIA calls time out after 2 s, and a hung app counts as unreadable); plain text typing is read back through UIA `TextPattern`/`ValuePattern` afterwards, never from a password field or one under it: text that changed in any way counts as delivered (autocomplete, autocorrect, a length limit), and only a field left unchanged for 1 s, and still unchanged 300 ms after its UI thread answers a message, fails with `type_not_delivered` (a thread that does not answer within 2 s is not checked)). The pointer never moves. Shortcuts with modifiers need drive mode. | `uia.rs` (`plan_act`), `background.rs` (`verify_typed`), `winlist.rs` (`background_key_target`) |
+| Act, drive | `SendInput`, every record tagged `EVENT_TAG` in `dwExtraInfo`; typed text goes one character per call with a 15 ms pause at every length (one burst lost and repeated characters in Windows 11 Notepad, and squeezing long lines down to 6 ms still corrupted 2,000-character runs, public #939); the brain refuses a Drive `type` line over 1,000 characters (about 15 s) and tells the model to split it; before each character after the first, a user key or button press, a scroll, lost hooks, a held modifier or another window in front stops the line and lets go of held keys; refused while the user holds left or right Shift, Ctrl, Alt or Win (keys the agent holds itself are left out); in Private mode every point and press must be on the target's window and keys go out only while it is in front; punctuation through `VkKeyScanExW` on the foreground layout, except `=`, `-`, `,` and `.` with Ctrl or Win, whose key is the same on every layout; swapped mouse buttons (`SM_SWAPBUTTON`) are followed | `keys.rs` (`drive`, `pace_typing`, `modifier_guard`, `require_on_target`) |
 | Held keys and buttons | what the agent holds (`hold control`, `hold mouse`) is tracked and let go of on Esc twice, takeover, `release all`, a `SendInput` that Windows cuts short (including a character left half typed) and exit; `computer.input.nack` lists what was released | core `plan::Held`, `Input::release_all`; `keys.rs` |
-| Esc twice, takeover | `WH_KEYBOARD_LL` and `WH_MOUSE_LL` on their own thread, never swallowing input; the session polls them between brain messages and before every command; if the hook loop fails (`GetMessageW` returns -1) the session stops as if Esc was pressed twice | `hooks.rs`, core `safety.rs`, `session.rs` (`poll_user`) |
+| Esc twice, takeover | `WH_KEYBOARD_LL` and `WH_MOUSE_LL` on their own thread, never swallowing input; the session polls them between brain messages and before every command; both are put in again every 2 s, because Windows drops a slow hook without a word; if that is refused, or the hook loop fails (`GetMessageW` returns -1) the session stops as if Esc was pressed twice | `hooks.rs`, core `safety.rs`, `session.rs` (`poll_user`) |
 
 Esc twice stops the session in every mode. Takeover (user input interrupting
 the agent) applies while commands run or the agent holds a key or button,
 and not in background or guide mode, as in the macOS app: the rest of the
 batch never runs and held keys are let go.
 
-Esc twice may not reach Freefall while a window running as administrator
-has focus: Windows does not pass input meant for an elevated window to a
-non-elevated process's hooks. Click a normal window first, or close the
-terminal running `freefall-windows`. The client says so before the first frame.
+While the PC is locked, the screen saver is on or a Windows permission prompt
+is open, no frame is sent and no line runs in any mode, for what is captured
+then is not what the user sees. The brain is told why and the task goes on
+when the user's screen is back; it gives up after 30 s, or after three
+minutes of waiting for the answer to a permission prompt (`desk.rs`).
 
-Drive mode needs a consent UI the headless binary does not have, so
-`freefall-windows` refuses `--mode drive` today (TODO in
-`clients/core/src/runner.rs`). The drive fixes above are tested with fakes on
-any OS and, on the Windows runner, by `tests/e2e_windows.rs`; none has run on
-a real desktop yet.
+Windows does not pass input meant for a window that runs as administrator to
+a program that does not, in either direction: the hooks do not hear Esc there,
+and clicks and keys sent there are dropped. So while such a window has focus,
+no line runs in any mode and a Drive line under way is interrupted; a line
+aimed at one is refused. Both errors start with `elevated_target`. Click a
+normal window and the run goes on, or close the terminal running
+`freefall-windows`. `--private` with an app that runs as administrator does
+not start in Background and Drive, and says so in Dry run and Guide. The
+levels are read from each program's token (`win/probe.rs`, `level`); one that
+cannot be read counts as higher (`elevated.rs`).
+
+Drive runs only with `--drive-consent` (the tray asks first). The drive
+fixes above are tested with fakes on any OS and on a real desktop by
+`tests/e2e_windows.rs` (`drive_session_clicks_and_types_with_send_input`:
+SendInput clicks and typing into the fixture app).
 
 The session sends `platform: "windows"` in `session.create`, so the brain plans
 ctrl shortcuts (`cmd` is the Windows key there), the safety gate confirms
@@ -93,7 +153,10 @@ the Windows shell deny rules.
 
 Coordinates: the client is per-monitor DPI aware (v2), so global points are
 physical pixels and every display reports scale 1. Full-screen capture uses
-the primary monitor (display 1). At startup, `--private APP` picks the monitor
+the primary monitor (display 1) unless `--display N` names another one; a
+number that is not there ends the run before anything is shared. A display
+keeps its number for the whole run, also when others are plugged in or out,
+and one that is plugged in again gets its number back. At startup, `--private APP` picks the monitor
 showing the largest part of the app's topmost visible window. It stays on
 that monitor for the session. If you move the app to another monitor, start
 a new session there.
@@ -167,8 +230,9 @@ work by name in a new terminal (public #1105).
   Freefall again, instead of asking to set the key a second time.
 
 - **The brain proves it is ours.** A brain the client or the Start menu entry
-  starts gets a fresh 32-byte owner token in `FREEFALL_OWNER_TOKEN` (the
-  entry makes it with the bundled Python). Every client run sends a fresh
+  starts gets a fresh 32-byte owner token: from the client on its stdin, from
+  the entry in `FREEFALL_OWNER_TOKEN` (a batch file cannot keep a stdin open;
+  it makes the token with the bundled Python). Every client run sends a fresh
   nonce and HMAC-SHA256(token, "freefall owner app\n" + nonce) in
   `session.create` and needs HMAC-SHA256(token, "freefall owner brain\n" +
   nonce) back in `session.created`: the Mac app's handshake. Until then the

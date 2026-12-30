@@ -24,6 +24,7 @@ never replaced by another backend.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from urllib.parse import urlsplit
 
 from ..config import Config, _is_loopback, split_spec
@@ -141,27 +142,39 @@ def keep_local(cfg: Config) -> list[str]:
     )
 
 
-def keep_unnamed_local(cfg: Config, why: str, voice_hint: str = "--stt parakeet:v3") -> list[str]:
+def keep_unnamed_local(
+    cfg: Config, why: str, voice_hint: str = "--stt parakeet:v3", also_named: Iterable[str] = ()
+) -> list[str]:
     """The safety check and speech-to-text the user did not name stay on this
-    computer: the offline 'local' checker, and push to talk off. Used by
+    computer: the offline 'local' checker, and push to talk off or with a
+    speech model that is already downloaded. Used by
     keep_local, and by `serve --only-named-hosted` (the Windows client's
     bundled brain, which inherits the shell's keys: a key in the environment
-    alone never sends anything to that company). `why` starts each note.
+    alone never sends anything to that company). `why` starts each note;
+    `also_named` are jobs named some other way than in the configuration.
     Changes `cfg`; returns what it changed, in plain words.
     """
     notes = []
-    if "decider" not in cfg.named and not is_local("decider", cfg.decider, cfg):
+    named = {*cfg.named, *also_named}
+    if "decider" not in named and not is_local("decider", cfg.decider, cfg):
         notes.append(
             f"{why}, so the safety check uses the offline 'local' "
             f"checker instead of {cfg.decider} (set decider to choose a hosted one)"
         )
         cfg.decider = "local"
-    if "stt" not in cfg.named and not stt_is_local(cfg.stt, cfg):
-        notes.append(
-            f"{why}, so push to talk does not send your voice to "
-            f"{cfg.stt}: pick a speech model on this computer ({voice_hint}), "
-            "or set stt to choose a hosted one"
-        )
+    if "stt" not in named and not stt_is_local(cfg.stt, cfg):
+        from ..audio import local_speech
+
+        # Still "off" with a model here: push to talk falls back to it, and
+        # naming it would turn Live mode off (session.live_start).
+        if spec := local_speech.downloaded():
+            notes.append(f"{why}, so push to talk uses {spec} on this computer instead of {cfg.stt}")
+        else:
+            notes.append(
+                f"{why}, so push to talk does not send your voice to "
+                f"{cfg.stt}: pick a speech model on this computer ({voice_hint}), "
+                "or set stt to choose a hosted one"
+            )
         cfg.stt = "off"
     return notes
 

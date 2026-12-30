@@ -190,6 +190,11 @@ FOCUS_UNCHECKED_HOLD = re.compile(r"\bfocused (?:field|element)\b.*\bcould not b
 # A pixel click this close to the screen's top-left corner is refused (_corner_click_refusal).
 CORNER_PX = 2
 HOLD_TURN_AFTER_S = 3.0
+# The Windows client holds frames while Windows asks for permission on a
+# screen of its own (clients/windows/src/desk.rs, PROMPT): the user has to
+# read it and answer, so the run waits longer than for other holds.
+WINDOWS_PROMPT_HOLD = re.compile(r"\bWindows permission prompt\b")
+WINDOWS_PROMPT_MAX_S = 180.0
 # While that hold lasts, a line that would write text is refused: the
 # focused field is the one the client could not check.
 HOLD_TEXT_REFUSED = "a new picture comes once the app can check the field"
@@ -697,6 +702,7 @@ PROMOTED_NO_INPUT_CODES = frozenset(
     {
         "element_disabled",
         "off_target_element",
+        "ambiguous_element",
         "off_target_window",
         "read_only_field",
         SECURE_FIELD,
@@ -1110,6 +1116,26 @@ def moves_focus(cmd: Command) -> bool:
     # Every press but plain modifiers: arrows move through a list or a
     # dialog's buttons, Escape closes a sheet, Cmd+N opens a window.
     return v == "press" and not set(a["keys"]) <= MODIFIER_KEYS
+
+
+# Keys that keep the caret in a field: alone or with Shift, and those that do
+# so with Cmd, Ctrl or Option too (select all, copy, a word back).
+_CARET_KEYS = frozenset({"left", "right", "delete", "forwarddelete", "home", "end"})
+_FIELD_KEYS = _CARET_KEYS | {"up", "down", "space"}
+_FIELD_CHORD_KEYS = _CARET_KEYS | set("acvxzy")
+
+
+def stays_in_field(cmd: Command, down: set[str]) -> bool:
+    """A key line that leaves the keyboard focus in the text field it is in
+    (`down`: SafetyGate.keys_down). Anything not known to stay may leave it."""
+    if cmd.verb == "release":
+        return cmd.args.get("key") not in ("mouse", "all")
+    if not down:
+        return False
+    keys = down - MODIFIER_KEYS
+    if down & CHORD_MODIFIERS:
+        return keys <= _FIELD_CHORD_KEYS
+    return all(k in _FIELD_KEYS or len(k) == 1 for k in keys)
 
 
 # Pointer lines the client refuses as a stale target before posting anything:
@@ -5352,6 +5378,7 @@ class Brain:
         posted_t = res.posted_t
         ctx = readback.Context(
             read=self.read_controls,
+            partial=lambda: self.controls_partial,
             retry_missing=self.can_query_controls(),
             stopping=self._stopping,
             changes=lambda: getattr(self.ring, "changes", None),
@@ -8755,8 +8782,13 @@ class Brain:
                 # break pressed Return in the field, which may have sent it
                 # and moved focus with it.
                 self._verified_focus = None
-            if res.error is None and not (cmd.verb in ("type", "el_type") and leaves_field_at(cmd.args["text"]) < 0):
-                # Focus may have left the password field (or Return sent it).
+            if (
+                res.error is None
+                and not (cmd.verb in ("type", "el_type") and leaves_field_at(cmd.args["text"]) < 0)
+                and not stays_in_field(cmd, self.gate.keys_down(cmd))
+            ):
+                # Focus may have left the password field (or Return sent it);
+                # Backspace, an arrow or select all leaves it there.
                 self._secure_focus = False
         self._track_planned(cmd, res, left_click, clicked)
         launch = self._start_launch
@@ -9254,7 +9286,14 @@ class Brain:
         start = self.clock.now()
         while self.frames_held and (held := self.frames_held()) is not None:
             reason, since = held
-            if self.clock.now() >= deadline or self.killswitch.stopped:
+            if self.killswitch.stopped:
+                return reason
+            if WINDOWS_PROMPT_HOLD.search(reason):
+                # Once it is answered, any other hold gets its own full wait.
+                deadline = self.clock.now() + self.cfg.frames_held_max_s
+                if self.clock.now() >= start + max(WINDOWS_PROMPT_MAX_S, self.cfg.frames_held_max_s):
+                    return reason
+            elif self.clock.now() >= deadline:
                 return reason
             if (
                 hold_turn
@@ -10015,7 +10054,8 @@ class Brain:
                 failed = disp_task.done() and not disp_task.cancelled() and disp_task.exception() is exc
                 self._model_failed = not failed
                 detail = error_text(exc, limit=500)
-                self.print(f"provider error: {detail[:300]}")
+                # Not the model's fault when Windows blocked the input.
+                self.print(f"{'action failed' if failed else 'provider error'}: {detail[:300]}")
                 self._log("provider_error", error=detail)
             children = [disp_task, *assessments, *watchers]
             for child in children:
@@ -11803,6 +11843,9 @@ class Brain:
         a target): its windows on every layer, its alerts and system prompts.
         None: unknown, or the client reported only normal windows."""
         return None
+
+    # The last read_controls left something out: what is not in it is unknown.
+    controls_partial = False
 
     def can_query_controls(self) -> bool:
         """Whether an unanswered accessibility query can be retried."""

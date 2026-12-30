@@ -46,7 +46,6 @@ pub fn wheel_units(lines: i64) -> Option<i16> {
 pub const MODIFIER_VKS: [u16; 8] = [0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C];
 
 const NAMED: &[(&str, u16)] = &[
-    ("delete", 0x08),
     ("backspace", 0x08),
     ("tab", 0x09),
     ("return", 0x0D),
@@ -64,6 +63,9 @@ const NAMED: &[(&str, u16)] = &[
     ("right", 0x27),
     ("down", 0x28),
     ("forwarddelete", 0x2E),
+    // On Windows the word is the Delete key, as in the brain, whose safety
+    // check reads it that way (public PR 280). Backspace has its own name.
+    ("delete", 0x2E),
     ("help", 0x2F),
     ("cmd", 0x5B),
     ("win", 0x5B),
@@ -94,6 +96,7 @@ const EXTENDED: &[&str] = &[
     "right",
     "down",
     "forwarddelete",
+    "delete",
     "cmd",
     "win",
     "rightcmd",
@@ -131,6 +134,18 @@ pub fn virtual_key(key: &str) -> Result<Vk, String> {
         (Some(c), None) if c.is_ascii_alphanumeric() => Ok(Vk::Code(c.to_ascii_uppercase() as u16)),
         (Some(c), None) => Ok(Vk::NeedsLayout(c)),
         _ => Err(format!("unsupported Windows key: {key}")),
+    }
+}
+
+/// A key's name, for what the agent says it holds or let go of.
+pub fn vk_name(vk: u16) -> String {
+    if let Some((name, _)) = NAMED.iter().find(|(_, v)| *v == vk) {
+        return name.to_string();
+    }
+    match vk {
+        0x70..=0x7B => format!("f{}", vk - 0x6F),
+        0x30..=0x39 | 0x41..=0x5A => (vk as u8 as char).to_ascii_lowercase().to_string(),
+        _ => format!("key {vk:#x}"),
     }
 }
 
@@ -224,6 +239,39 @@ pub fn pace_typing(events: &[PlannedEvent]) -> (Vec<PlannedEvent>, Vec<bool>) {
     (out, gap)
 }
 
+const MOVES_ON: [char; 3] = ['\n', '\r', '\t'];
+
+/// For each pause between typed characters (`pace_typing`), in order: whether
+/// the character before it is a Return or Tab, which may have moved the
+/// keyboard to another field.
+pub fn pauses_after_a_move(events: &[PlannedEvent]) -> Vec<bool> {
+    let (paced, gaps) = pace_typing(events);
+    let moved = |e: &PlannedEvent| matches!(e, PlannedEvent::Unicode { text } if text.starts_with(MOVES_ON));
+    let after = paced.iter().zip(gaps.iter().skip(1));
+    after.filter(|(_, gap)| **gap).map(|(e, _)| moved(e)).collect()
+}
+
+/// The batch types, or presses Return or Space: what goes into the field with
+/// the keyboard, or submits it.
+pub fn enters(events: &[PlannedEvent]) -> bool {
+    events.iter().any(|e| match e {
+        PlannedEvent::Unicode { text } => !text.is_empty(),
+        PlannedEvent::KeyDown { key } => matches!(virtual_key(key), Ok(Vk::Code(VK_RETURN | 0x20))),
+        _ => false,
+    })
+}
+
+/// The last key of the batch is a Return or Tab.
+pub fn ends_with_a_move(events: &[PlannedEvent]) -> bool {
+    let last = events.iter().rev().find_map(|e| match e {
+        PlannedEvent::Unicode { text } => text.chars().last().map(|c| MOVES_ON.contains(&c)),
+        PlannedEvent::KeyDown { key } => Some(matches!(virtual_key(key), Ok(Vk::Code(VK_RETURN | VK_TAB)))),
+        PlannedEvent::MouseDown { .. } => Some(false),
+        _ => None,
+    });
+    last == Some(true)
+}
+
 /// The Start-key chords as virtual keys, sorted: win, win+s and ctrl+esc
 /// (the brain's `APP_SEARCH_COMBOS` for Windows).
 const START_CHORDS: [&[u16]; 3] = [&[0x5B], &[0x53, 0x5B], &[0x1B, 0xA2]];
@@ -300,7 +348,9 @@ pub struct TypingWatch<'a> {
 }
 
 impl<'a> TypingWatch<'a> {
-    /// Takes the user-input count now: create it before the batch is sent.
+    /// Takes the user-input count and the window in front now: create it
+    /// before the batch is sent, so a window that comes forward before or
+    /// right after the first character is seen at the first pause.
     pub fn new(
         user_input: &'a dyn Fn() -> u64,
         modifiers: &'a dyn Fn(&Held) -> Result<(), String>,
@@ -313,9 +363,17 @@ impl<'a> TypingWatch<'a> {
             front,
             on_target,
             input_at_start: user_input(),
-            window: None,
+            window: Some(front()),
             start_window: None,
         }
+    }
+
+    /// A click, a key or an element action just before the text may still be
+    /// bringing its window forward ([`Moving`]): the window is taken after the
+    /// first character instead.
+    pub fn after_a_move(mut self) -> Self {
+        self.window = None;
+        self
     }
 
     /// This line comes right after a Start-key line: Start or its search
@@ -325,9 +383,8 @@ impl<'a> TypingWatch<'a> {
         self
     }
 
-    /// Ok while typing may go on. The window in front is taken at the first
-    /// check, after the line's first character, so a click earlier in the
-    /// same batch may still bring a window forward.
+    /// Ok while typing may go on: no user input, no held modifier, and the
+    /// window in front is still the one the text started in.
     pub fn check(&mut self, held: &Held) -> Result<(), String> {
         let input = (self.user_input)();
         if input == u64::MAX {
@@ -356,6 +413,41 @@ impl<'a> TypingWatch<'a> {
     }
 }
 
+/// Whether text follows a click or key that may still bring a window forward
+/// (#939 review). The brain sends `click` and `type` back to back, so the
+/// clicked window may come to the front while the next post types its first
+/// character. Any other text keeps the window from before it.
+#[derive(Debug, Default)]
+pub struct Moving(bool);
+
+impl Moving {
+    fn step(moving: bool, e: &PlannedEvent) -> bool {
+        match e {
+            PlannedEvent::MouseDown { .. } | PlannedEvent::KeyDown { .. } => true,
+            PlannedEvent::Unicode { .. } => false,
+            _ => moving,
+        }
+    }
+
+    /// Something before the first text of this batch may be bringing a window
+    /// forward.
+    pub fn before_text(&self, events: &[PlannedEvent]) -> bool {
+        let before = events.iter().take_while(|e| !matches!(e, PlannedEvent::Unicode { .. }));
+        before.fold(self.0, Self::step)
+    }
+
+    /// The batch was sent. One that failed may never have clicked, so it
+    /// loosens nothing for the next text.
+    pub fn sent(&mut self, events: &[PlannedEvent], ok: bool) {
+        self.0 = ok && events.iter().fold(self.0, Self::step);
+    }
+
+    /// An element action may be bringing its window forward.
+    pub fn acted(&mut self) {
+        self.0 = true;
+    }
+}
+
 /// One SendInput INPUT record, before it becomes the Win32 struct.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Record {
@@ -373,6 +465,27 @@ fn buttons(b: Button) -> (u32, u32) {
         Button::Right => (0x0008, 0x0010),
         Button::Middle => (0x0020, 0x0040),
     }
+}
+
+/// Whether the left and right button are swapped for this batch: `read` asks
+/// Windows, except while one of them is down (`hold mouse`), which goes up as
+/// the same physical button. A held key does not pin them.
+pub fn swap_for_batch(held: &Held, events: &[PlannedEvent], previous: bool, read: impl FnOnce() -> bool) -> bool {
+    let left_or_right = |e: &PlannedEvent| match e {
+        PlannedEvent::MouseDown { button } | PlannedEvent::MouseUp { button } => *button != Button::Middle,
+        _ => false,
+    };
+    if !events.iter().any(left_or_right) || held.release_events().iter().any(left_or_right) {
+        return previous;
+    }
+    read()
+}
+
+/// SendInput's button flags are physical: with the primary button set to the
+/// right one (a left-handed mouse), the user's left click is the physical
+/// right button. Trades the left and right down and up bits.
+pub fn swap_buttons(flags: u32) -> u32 {
+    (flags & !0x001E) | ((flags & 0x0006) << 2) | ((flags & 0x0018) >> 2)
 }
 
 /// `dwExtraInfo` of every INPUT record the agent sends: the low-level hooks
@@ -455,6 +568,9 @@ pub fn drive(
     sleep: &mut dyn FnMut(u64),
     pause: &mut dyn FnMut(u64, &Held) -> Result<(), String>,
 ) -> Result<(), String> {
+    let stays = held.keys().to_vec();
+    let shortcut = shortcut_layout(layout, &stays);
+    let layout: &dyn Fn(char) -> Option<i16> = if in_shortcut(events, held) { &shortcut } else { layout };
     let (paced, gaps) = pace_typing(events);
     let events = &paced[..];
     let per_event: Vec<Vec<Record>> = events
@@ -510,6 +626,43 @@ pub fn drive(
         i = end;
     }
     Ok(())
+}
+
+/// Punctuation keys with one code on every keyboard: Windows calls 0xBB "for
+/// any country/region, the '+' key", and so on for the other three.
+fn same_on_every_layout(c: char) -> Option<i16> {
+    match c {
+        '=' | '+' => Some(0xBB),
+        ',' => Some(0xBC),
+        '-' => Some(0xBD),
+        '.' => Some(0xBE),
+        _ => None,
+    }
+}
+
+/// `layout` for a shortcut with Ctrl or Win, which means a key, not the
+/// character on it. Ctrl and "=" is zoom in on a German keyboard too, where
+/// typing "=" takes Shift and 0, and Ctrl and "-" is zoom out on a French one,
+/// where "-" is on the 6 key and Ctrl+6 goes to another tab. A sign that is
+/// already `held` went down by the plain layout, so it goes up by that one.
+fn shortcut_layout(layout: &dyn Fn(char) -> Option<i16>, held: &[String]) -> impl Fn(char) -> Option<i16> {
+    move |c| {
+        let plain = held.iter().any(|k| k.chars().eq([c]));
+        same_on_every_layout(c).filter(|_| !plain).or_else(|| layout(c))
+    }
+}
+
+/// One line presses a key and lets it go while Ctrl or Win, either side, is
+/// down. Not `hold` or `release`: a key that stays down goes up later by the
+/// plain layout (`release_records`), so it goes down by it too.
+fn in_shortcut(events: &[PlannedEvent], held: &Held) -> bool {
+    let pressed = events.iter().filter_map(|e| match e {
+        PlannedEvent::KeyDown { key } => virtual_key(key).ok(),
+        _ => None,
+    });
+    let mut down = held_vks(held).into_iter().map(Vk::Code).chain(pressed);
+    events.iter().any(|e| matches!(e, PlannedEvent::KeyUp { .. }))
+        && down.any(|vk| matches!(vk, Vk::Code(0xA2 | 0xA3 | 0x5B | 0x5C)))
 }
 
 /// The keyboard layout the keys still held went down with. They go up with
@@ -710,6 +863,27 @@ pub fn records_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_return_or_tab_is_known_to_drive_as_a_move() {
+        let text = |t: &str| PlannedEvent::Unicode { text: t.into() };
+        let press = |k: &str| {
+            [
+                PlannedEvent::KeyDown { key: k.into() },
+                PlannedEvent::KeyUp { key: k.into() },
+            ]
+        };
+        // One pause per character after the first: the one before "s" follows the Return.
+        assert_eq!(pauses_after_a_move(&[text("a\r\nse")]), [false, true, false]);
+        assert_eq!(pauses_after_a_move(&[text("ab"), text("c\td")]), [false, false, true]);
+        assert!(pauses_after_a_move(&press("return")).is_empty());
+        assert!(
+            ends_with_a_move(&[text("ada\n")]) && ends_with_a_move(&press("tab")) && ends_with_a_move(&press("enter"))
+        );
+        assert!(!ends_with_a_move(&[text("ada")]) && !ends_with_a_move(&press("down")) && !ends_with_a_move(&[]));
+        assert!(enters(&[text("a")]) && enters(&press("return")) && enters(&press("space")));
+        assert!(!enters(&press("tab")) && !enters(&press("a")) && !enters(&[]));
+    }
 
     #[test]
     fn named_letters_function_and_layout_keys() {
@@ -1498,6 +1672,199 @@ mod tests {
         assert_eq!(typed, 2, "N and o; the check after o sees Start and stops the rest");
     }
 
+    /// One `type` line in drive; the window in front changes from 1 to 2 after
+    /// `change_after` characters. Returns the characters that went out.
+    fn typed_until(change_after: usize, moving: &mut Moving) -> usize {
+        use std::cell::Cell;
+        let front = Cell::new(1isize);
+        let (user_input, modifiers) = (|| 0u64, |_: &Held| Ok(()));
+        let front_now = || front.get();
+        let anywhere = |_: isize| true;
+        let line = [PlannedEvent::Unicode { text: "hello".into() }];
+        let mut watch = TypingWatch::new(&user_input, &modifiers, &front_now, &anywhere);
+        if moving.before_text(&line) {
+            watch = watch.after_a_move();
+        }
+        let mut typed = 0;
+        let r = drive(
+            &line,
+            SCREEN,
+            &no_layout,
+            &mut Held::default(),
+            &mut |b| {
+                typed += 1;
+                if typed == change_after {
+                    front.set(2);
+                }
+                b.len()
+            },
+            &mut |_| {},
+            &mut |_, h| watch.check(h),
+        );
+        moving.sent(&line, r.is_ok());
+        assert_eq!(r.is_ok(), typed == 5);
+        typed
+    }
+
+    #[test]
+    fn a_window_that_pops_up_at_the_first_character_is_not_typed_into() {
+        assert_eq!(typed_until(1, &mut Moving::default()), 1);
+        assert_eq!(typed_until(2, &mut Moving::default()), 2);
+        assert_eq!(typed_until(9, &mut Moving::default()), 5);
+        // Right after a click, a key or an element action that window is the
+        // one it brings forward; it then stays.
+        let click = [
+            PlannedEvent::MouseDown { button: Button::Left },
+            PlannedEvent::MouseUp { button: Button::Left },
+        ];
+        let after = |ok| {
+            let mut m = Moving::default();
+            m.sent(&click, ok);
+            m.sent(&[PlannedEvent::Sleep { ms: 1 }], true);
+            m
+        };
+        let mut moving = after(true);
+        assert_eq!(typed_until(1, &mut moving), 5);
+        assert_eq!(typed_until(1, &mut moving), 1, "the text after that is strict again");
+        assert_eq!(typed_until(2, &mut after(true)), 2);
+        assert_eq!(typed_until(1, &mut after(false)), 1, "a failed click loosens nothing");
+        let mut acted = Moving::default();
+        acted.acted();
+        assert_eq!(typed_until(1, &mut acted), 5);
+        // Text before the click in one batch is strict.
+        let text = [PlannedEvent::Unicode { text: "a".into() }];
+        assert!(!Moving::default().before_text(&[&text[..], &click[..]].concat()));
+        assert!(Moving::default().before_text(&[&click[..], &text[..]].concat()));
+    }
+
+    /// What VkKeyScanExW answers for these signs, from Windows' own layout
+    /// files: the low byte is the key, 0x01.. means with Shift.
+    fn keyboard(name: &'static str) -> impl Fn(char) -> Option<i16> {
+        move |c| {
+            Some(match (name, c) {
+                ("Czech", '+') => 0x0031,
+                ("German", '+') => 0x00BB,
+                (_, '+') => 0x01BB,
+                ("German", '=') => 0x0130,
+                (_, '=') => 0x00BB,
+                ("French", '-') => 0x0036,
+                (_, '-') => 0x00BD,
+                ("US", '/') => 0x00BF,
+                ("German", '/') => 0x0137,
+                _ => -1,
+            })
+        }
+    }
+
+    /// The key codes `line` sends in drive on that keyboard, down then up.
+    fn sent(line: &str, on: &'static str, held: &mut Held) -> Result<Vec<(u16, bool)>, String> {
+        use freefall_client_core::lines::parse;
+        use freefall_client_core::plan::{Mapping, plan};
+        let map = Mapping {
+            region: [0.0, 0.0, 100.0, 100.0],
+            frame: [100, 100],
+        };
+        let mut out = Vec::new();
+        drive(
+            &plan(&parse(line)?, &map)?,
+            SCREEN,
+            &keyboard(on),
+            held,
+            &mut |b| {
+                out.extend(b.iter().filter_map(|r| match r {
+                    Record::Key { vk, flags, .. } => Some((*vk, flags & KEYEVENTF_KEYUP == 0)),
+                    _ => None,
+                }));
+                b.len()
+            },
+            &mut |_| {},
+            &mut |_, _| Ok(()),
+        )?;
+        Ok(out)
+    }
+
+    #[test]
+    fn zoom_is_the_same_key_on_every_keyboard() {
+        for on in ["US", "German", "French", "Czech"] {
+            for (line, vk) in [
+                ("press control+=", 0xBB),
+                ("press control++", 0xBB),
+                ("press control+-", 0xBD),
+            ] {
+                let want = vec![(0xA2, true), (vk, true), (vk, false), (0xA2, false)];
+                assert_eq!(sent(line, on, &mut Held::default()), Ok(want), "{line} on {on}");
+            }
+        }
+        // With Ctrl held by an earlier line too, and the key itself is let go.
+        let mut held = Held::default();
+        sent("hold control", "French", &mut held).unwrap();
+        assert_eq!(
+            sent("press -", "French", &mut held),
+            Ok(vec![(0xBD, true), (0xBD, false)])
+        );
+        assert_eq!(held.names(), ["control"]);
+    }
+
+    #[test]
+    fn a_sign_outside_a_shortcut_is_still_the_one_on_the_keyboard() {
+        let none = || Held::default();
+        assert_eq!(
+            sent("press -", "French", &mut none()),
+            Ok(vec![(0x36, true), (0x36, false)])
+        );
+        assert!(sent("press =", "German", &mut none()).is_err(), "it needs Shift there");
+        assert!(sent("press alt+=", "German", &mut none()).is_err());
+        assert!(
+            sent("press ctrl+/", "German", &mut none()).is_err(),
+            "no one code for it"
+        );
+        // Held signs go down and up by the plain layout.
+        let mut held = none();
+        assert_eq!(sent("hold -", "French", &mut held), Ok(vec![(0x36, true)]));
+        sent("hold control", "French", &mut held).unwrap();
+        assert_eq!(sent("release -", "French", &mut held), Ok(vec![(0x36, false)]));
+    }
+
+    #[test]
+    fn swapped_buttons_stay_so_until_the_button_is_up() {
+        let mut held = Held::default();
+        let (down, up) = (
+            PlannedEvent::MouseDown { button: Button::Left },
+            PlannedEvent::MouseUp { button: Button::Left },
+        );
+        held.apply(&PlannedEvent::KeyDown { key: "shift".into() });
+        assert!(swap_for_batch(&held, std::slice::from_ref(&down), false, || true));
+        held.apply(&down);
+        assert!(swap_for_batch(&held, &[], true, || false));
+        assert!(swap_for_batch(&held, std::slice::from_ref(&up), true, || false));
+        held.apply(&up);
+        assert!(!swap_for_batch(&held, &[down], true, || false));
+        // Left and right trade places; the wheel, the middle button and moves stay.
+        for (from, to) in [(0x02, 0x08), (0x04, 0x10), (0x08, 0x02), (0x10, 0x04)] {
+            assert_eq!(swap_buttons(MOUSEEVENTF_MOVE | from), MOUSEEVENTF_MOVE | to);
+        }
+        for other in [0x20, 0x40, MOUSEEVENTF_WHEEL, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_ABSOLUTE] {
+            assert_eq!(swap_buttons(other), other);
+        }
+    }
+
+    #[test]
+    fn a_key_has_a_name_again() {
+        assert_eq!(
+            (vk_name(0x08), vk_name(0x2E)),
+            ("backspace".into(), "forwarddelete".into())
+        );
+        for (vk, name) in [
+            (0x28, "down"),
+            (0x41, "a"),
+            (0x37, "7"),
+            (0x74, "f5"),
+            (0xE2, "key 0xe2"),
+        ] {
+            assert_eq!(vk_name(vk), name);
+        }
+    }
+
     #[test]
     fn a_target_change_mid_line_stops_typing_in_drive() {
         use std::cell::Cell;
@@ -1761,7 +2128,11 @@ mod tests {
             ("pgdn", 0x22, EXT),
             ("page_down", 0x22, EXT),
             ("del", 0x2E, EXT),
+            // As the brain's safety check reads the word on Windows.
+            ("delete", 0x2E, EXT),
+            ("forwarddelete", 0x2E, EXT),
             ("bksp", 0x08, 0),
+            ("backspace", 0x08, 0),
             ("ret", 0x0D, 0),
             ("spacebar", 0x20, 0),
             ("arrowleft", 0x25, EXT),

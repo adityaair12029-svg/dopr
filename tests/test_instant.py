@@ -907,6 +907,15 @@ def test_open_my_projects_folder_runs_without_the_planner(monkeypatch, mac_home,
     assert net.calls == []
 
 
+def test_scroll_lines_are_lines_not_notches():
+    def dy(text):
+        return instant.match(text, platform="windows").dy
+
+    assert dy("scroll down 3 lines") == dy("scroll down 1") == instant.NOTCH_PX
+    assert dy("scroll up by 1 line") == -instant.LINE_PX
+    assert dy("scroll down 2 notches") == 2 * instant.NOTCH_PX
+
+
 @pytest.mark.parametrize(
     "site, prefix",
     [

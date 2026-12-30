@@ -45,14 +45,15 @@ def good() -> dict:
             d(PY, BRAIN, "pyth~1|python"),
         ],
         "Component": [c(k, v) for k, v in (("cLaunch", "INSTALLFOLDER"), ("cLic", "INSTALLFOLDER"))]
-        + [c("cBinBrain", BIN), c("cExe", BIN), c("cPy", PY), c("cCli", BIN)],
+        + [c("cBinBrain", BIN), c("cExe", BIN), c("cTray", BIN), c("cPy", PY), c("cCli", BIN)],
         "File": [
             f("fLaunch", "cLaunch", "abcd.cmd|freefall.cmd"),
             f("fLic", "cLic", "LICENSE.txt"),
             f("fBinBrain", "cBinBrain", "ijkl.exe|freefall-brain.exe"),
             f("fExe", "cExe", "mnop.exe|freefall-windows.exe"),
+            f("fTray", "cTray", "qrst.exe|freefall-tray.exe"),
             f("fPy", "cPy", "python.exe"),
-            f("fCli", "cCli", "qrst.exe|freefall.exe"),
+            f("fCli", "cCli", "uvwx.exe|freefall.exe"),
         ],
         "Shortcut": [
             {
@@ -113,9 +114,10 @@ def test_the_v020_package_fails_on_every_missing_piece():
         (lambda t: t["File"].pop(0), "no freefall.cmd"),
         # The brain launcher on PATH.
         (lambda t: t["File"].pop(2), "no bin\\freefall-brain.exe"),
-        (lambda t: t["File"].pop(4), "brain\\python\\python.exe"),
+        (lambda t: t["File"].pop(4), "bin\\freefall-tray.exe"),
+        (lambda t: t["File"].pop(5), "brain\\python\\python.exe"),
         # The freefall command on PATH (public #2555).
-        (lambda t: t["File"].pop(5), "no bin\\freefall.exe"),
+        (lambda t: t["File"].pop(6), "no bin\\freefall.exe"),
         (lambda t: t["Component"][0].update(Directory_=BIN), "no freefall.cmd"),
         (lambda t: t["Shortcut"][0].update(Target="[INSTALLFOLDER]LICENSE.txt"), "no Start menu entry"),
         (lambda t: t["Shortcut"][0].update(Directory_="DesktopFolder"), "no Start menu entry"),
@@ -322,10 +324,12 @@ def test_the_build_links_the_c_runtime_in_and_checks_the_client():
     script = (ROOT / "clients/windows/packaging/build-msi.ps1").read_text(encoding="utf-8")
     flags = re.search(r'\$env:RUSTFLAGS = "([^"]*)"', script).group(1)
     assert "-C target-feature=+crt-static" in flags
-    copied = script.index('-Destination (Join-Path $Stage "bin")')
-    check = script.index('check_msi.py") imports (Join-Path $Stage "bin\\freefall-windows.exe")')
-    assert copied < check < script.index("4/4 MSI")
-    assert 'throw "the client needs a Visual C++ runtime DLL' in script[check:]
+    # The client and the tray app are each copied, then checked, before the MSI is built.
+    loop = script.index("foreach ($Exe in $Built) {")
+    copied = script.index('-Destination (Join-Path $Stage "bin")', loop)
+    check = script.index('check_msi.py") imports (Join-Path $Stage "bin\\$Name")', loop)
+    assert loop < copied < check < script.index("4/4 MSI")
+    assert 'throw "$Name needs a Visual C++ runtime DLL' in script[check:]
 
 
 def test_a_launcher_must_be_the_pinned_pips_t64_exe(monkeypatch):

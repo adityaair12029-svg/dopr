@@ -49,14 +49,21 @@ def test_a_start_menu_entry_runs_the_launcher():
     pkg = wxs().find(f"{W}Package")
     menu = [d for d in pkg.findall(f"{W}StandardDirectory") if d.get("Id") == "ProgramMenuFolder"]
     assert len(menu) == 1
-    (comp,) = menu[0].findall(f"{W}Component")
-    (link,) = comp.findall(f"{W}Shortcut")
-    assert link.get("Name") == "Freefall" and link.get("Target") == "[INSTALLFOLDER]freefall.cmd"
-    assert link.get("WorkingDirectory") == "INSTALLFOLDER"
-    key = comp.find(f"{W}RegistryValue")
-    assert key.get("KeyPath") == "yes" and key.get("Root") == "HKCU"  # ICE43
+    # "Freefall" runs the launcher; "Freefall (tray)" runs the notification area app.
+    comps = menu[0].findall(f"{W}Component")
+    targets = {}
     feature = pkg.find(f"{W}Feature")
-    assert comp.get("Id") in {r.get("Id") for r in feature.findall(f"{W}ComponentRef")}
+    for comp in comps:
+        (link,) = comp.findall(f"{W}Shortcut")
+        targets[link.get("Name")] = link.get("Target")
+        assert link.get("WorkingDirectory") == "INSTALLFOLDER"
+        key = comp.find(f"{W}RegistryValue")
+        assert key.get("KeyPath") == "yes" and key.get("Root") == "HKCU"  # ICE43
+        assert comp.get("Id") in {r.get("Id") for r in feature.findall(f"{W}ComponentRef")}
+    assert targets == {
+        "Freefall": "[INSTALLFOLDER]freefall.cmd",
+        "Freefall (tray)": "[INSTALLFOLDER]bin\\freefall-tray.exe",
+    }
 
 
 def test_the_installer_has_pages_and_says_where_freefall_went():
@@ -156,10 +163,13 @@ def test_the_build_pins_the_ui_extension_and_passes_the_license():
 
 
 def test_no_new_program_ships_for_the_start_menu():
-    # The only program the build copies in is the client; cmd.exe runs the
-    # Start menu launcher, and the commands on PATH are pip's launchers.
+    # The programs the build copies in are the client and the tray app (each
+    # checked for a Visual C++ runtime import); cmd.exe runs the Start menu
+    # launcher, and the commands on PATH are pip's launchers.
     copied = re.findall(r"Copy-Item -LiteralPath (\S+) -Destination \(Join-Path \$Stage \"bin\"\)", SCRIPT)
-    assert copied == ["$Client[0]"], "only the client executable Cargo reported (public #455)"
+    assert copied == ["$Exe"], "only the executables Cargo reported (public #455)"
+    assert "foreach ($Exe in $Built) {" in SCRIPT
+    assert '-ne "freefall-tray.exe freefall-windows.exe") { throw' in SCRIPT
     assert not re.findall(r"Copy-Item -LiteralPath \(Join-Path [^)]*\"[^\"]+\.exe\"\)", SCRIPT)
     assert 'foreach ($Launcher in @("freefall.cmd"))' in SCRIPT
     assert '($Text -replace "`r?`n", "`r`n")' in SCRIPT, "launchers are written with CRLF"
@@ -179,8 +189,8 @@ def test_freefall_brain_works_by_name_from_path():
     brain = (PKG / "freefall-brain.py").read_text(encoding="utf-8")
     assert brain.isascii() and brain.startswith("#!python\n"), "pip wraps only a #!python script"
     # The brain's serve command, with every argument (--port and the like) as typed.
-    assert 'sys.exit(main(["serve", *sys.argv[1:]]))' in brain
-    assert "from freefall.cli import main" in brain
+    assert 'sys.exit(entry(["serve", *sys.argv[1:]]))' in brain
+    assert "from freefall.cli import entry" in brain
     for needle in (
         '"bin\\freefall-brain.exe"',
         '@("freefall-brain.cmd", "bin\\freefall-brain.cmd", "bin\\freefall.cmd")',
@@ -221,7 +231,7 @@ def test_the_launcher_starts_the_brain_once_and_runs_tasks_in_dry_run():
     assert 'start "Freefall brain" /min "%HERE%bin\\freefall-brain.exe" --only-named-hosted' in body
     # A typed task stays text: delayed expansion, quotes dropped, one argument.
     assert "setlocal EnableDelayedExpansion" in body and 'set "TASK=!TASK:"=!"' in body
-    assert '"!CLIENT!" --text "!TASK!"' in body
+    assert '"!CLIENT!" --seconds 180 --text "!TASK!"' in body
     assert "--mode" not in body, "the Start menu entry runs in the client's default mode, dry-run"
 
 
@@ -394,7 +404,7 @@ def test_freefall_on_path_is_pips_launcher_and_cmd_never_parses_its_arguments():
     assert 'foreach ($Command in @("freefall.exe", "freefall-brain.exe"))' in SCRIPT, "the build runs both once"
     assert '& (Join-Path $Stage "bin\\$Command") --help' in SCRIPT
     assert LAUNCHER_TOOL.isascii()
-    assert 'DEFAULT_ENTRY = "freefall = freefall.cli:main"' in LAUNCHER_TOOL
+    assert 'DEFAULT_ENTRY = "freefall = freefall.cli:entry"' in LAUNCHER_TOOL
     assert 'DEFAULT_PYTHON = "..\\\\brain\\\\python\\\\python.exe"' in LAUNCHER_TOOL
     assert "maker.executable = '\"<launcher_dir>\\\\' + args.python + '\" -I -B'" in LAUNCHER_TOOL
     assert "from pip._vendor.distlib.scripts import ScriptMaker" in LAUNCHER_TOOL

@@ -1,13 +1,20 @@
 //! The real Windows backends. Compiled on Windows only; every decision they
 //! make lives in the OS-neutral modules next to this one, tested on any OS.
 
+pub mod at_point;
+pub mod audio;
 pub mod ax;
 pub mod capture;
+pub mod desk;
+pub mod displays;
+pub mod front;
 pub mod input;
 pub mod jpeg;
 pub mod monitor;
+pub mod open;
+pub mod paint;
 pub mod probe;
-
+pub mod secrets;
 use freefall_client_core::backend::Backends;
 use freefall_client_core::privacy::TargetBinding;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoIncrementMTAUsage, CoInitializeEx};
@@ -170,10 +177,11 @@ pub fn spawn_alone(cmd: &mut std::process::Command) -> std::io::Result<()> {
 /// Capture, UI Automation, input and the process probe. `target` is the
 /// bound instance in Private mode; None for full screen.
 pub fn backends(target: Option<TargetBinding>, background: bool) -> Result<Backends, String> {
+    let task = input::SharedTask::default();
     Ok(Backends {
         capture: Box::new(capture::WinCapture::new(target)?),
-        ax: Box::new(ax::WinAx::new(background)?),
-        input: Box::new(input::WinInput::default()),
+        ax: Box::new(ax::WinAx::new(background, task.clone())?),
+        input: Box::new(input::WinInput::new(task)),
         probe: Box::new(probe::WinProbe),
     })
 }

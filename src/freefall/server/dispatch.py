@@ -29,11 +29,12 @@ from ..brain.loop import (
 )
 from ..brain.done_proof import _NAME_TASK as NAME_TASK
 from ..brain.say_turn import SAID_CONFIRM
-from ..brain.prompt import BACKGROUND_HINT
+from ..brain.prompt import is_background_hint
 from ..clock import ActionTiming
 from ..commands import (
     COORD_VERBS,
     ELEMENT_REF_VERBS,
+    ELEMENT_VERBS,
     GUIDE_VERBS,
     MAX_ACT_LINES,
     MUTATING,
@@ -44,10 +45,10 @@ from ..commands import (
 )
 from ..config import split_spec
 from ..open_links import SCHEME, planner_link
-from ..elements import _clean_text
+from ..elements import TEXT_KEYS, _clean_text
 from ..redact import redact
 from ..typed_text import scrub as scrub_typed
-from ..platforms import resolve_platform
+from ..platforms import resolve_platform, this_computer
 from ..act.keys import normalize_key
 from ..safety.gate import (
     FLOOR_UNASKED_NOTE,
@@ -159,6 +160,8 @@ def _reported_name(name: str) -> str:
 
 
 class WireGate(SafetyGate):
+    lands_on: tuple[dict, ...] = ()  # the controls a line of SessionBrain.raw points at, for the question
+
     def __init__(self, session, decider):
         self.s = session
         cfg = session.cfg
@@ -247,7 +250,7 @@ class WireGate(SafetyGate):
             verdict.reason.removeprefix("target is ")
             if verdict.reason.startswith("target is ")
             else (verdict.reason if verdict.reason.startswith("the focused element") else "")
-        )
+        ) or ", ".join(dict.fromkeys(self._describe(cmd, "", [el]) for el in self.lands_on))
         what = f"{cmd.raw} ({target})" if target else describe_command(cmd)
         said = verdict.reason.startswith(SAID_CONFIRM)
         if said:
@@ -671,6 +674,9 @@ RECOVERY_HINTS = {
     'clicked. Press the control itself (its #N in the list, or press "Name" with the control\'s own name) if '
     "the task needs it, or pick another element.",
     "off_target_element": "that element is not in the app you are working in. Use the elements listed this turn.",
+    # Windows and Linux: two controls with the same role, name and place.
+    "ambiguous_element": "nothing was pressed or typed: more than one control there looks the same, so its number "
+    "does not say which one is meant. Click the one you want by its position in the screenshot instead, or say so with say if you cannot.",
     "read_only_field": "nothing was typed: that text area shows text but cannot be edited (a message's header, a "
     "label). In a Mail compose window the body is not in the element list: focus Subject, press tab, then type; never "
     "click a point. Elsewhere, type into an editable field from this turn's elements.",
@@ -696,17 +702,43 @@ RECOVERY_HINTS = {
     "another listed element that leads to the same place, or say so with say.",
     "element_read_only": "that field cannot be written to, so nothing was typed. Look for another way to change it, "
     "or say so with say.",
+    "element_no_text": "that element takes no text, so nothing was typed. Pick an editable field from this turn's "
+    "elements, or click into the field first; never repeat the same line.",
+    # Windows: the window in front (or under the point) runs as administrator,
+    # and Windows drops input from every app that does not. Nothing was sent.
+    "elevated_target": "that window runs as administrator, or Windows does not say whether it does, and it lets no "
+    "ordinary app click or type in one that does, so nothing was sent. Do not try it again. Do the rest without that window if you can; otherwise use say to ask the "
+    "user to do that step themselves.",
+    # Windows: the app gave no answer before anything was asked of it.
+    "app_busy": "the app is busy and did not answer in time, so nothing was done. Write wait 2000, look at the new "
+    "screenshot, then try that line once more; if the app still does not answer, say so with say.",
     "background_drag": "the mouse button cannot be held down in Background mode on Windows, so nothing was drawn, "
     "selected or moved. Use the listed elements, menus or single keys instead, or say so with say.",
+    "background_click": "this app ignores mouse messages in Background mode and that place has no control that can be "
+    "used by itself, so nothing was clicked or scrolled. Use a listed element (press #N, type #N), or ask the user "
+    "with say to switch to Drive mode.",
+    "other_window": "nothing was typed or pressed: the keyboard is in another window of this app than the one you "
+    "worked in. Click the field or control you mean, then type or press again.",
+    "single_line_text_box": "nothing was typed: the text goes on after a new line or tab, and that box holds one line. "
+    "Type into one field at a time: click a field (or use type #N), type its text, then do the next one.",
+    "several_text_boxes": "nothing was typed: that window has several text fields and none is known to have the "
+    "keyboard. Click the field you mean (or use type #N), then type again.",
 }
 # The Windows client says these as bad_command, before it sends anything.
 WINDOWS_REFUSALS = {
     "bad_command: element has no press action": "element_no_press",
     "bad_command: the field is read-only": "element_read_only",
     "bad_command: could not read the current field value": "element_read_only",
+    "bad_command: element takes no text": "element_no_text",
     "bad_command: no point for the click": "background_drag",
+    "type_not_delivered: target window has multiple text fields": "several_text_boxes",
+    "app_not_responding: the app did not answer in time, so nothing was done": "app_busy",
 }
 MAX_RECOVERIES = 2  # refusals in a row before the task stops
+STALE_NUMBERS = (
+    "What is around that control keeps changing, so its number is out of date each time. "
+    "Click it by its position in the screenshot instead."
+)
 FOCUS_REPORT_LAG_S = 1.2  # a client.state this long after a focus move reflects it
 # Finder's own text fields, by the name the Mac client gives in a line's
 # observed.focus_name: the field that renames a file, and Go to Folder's path.
@@ -847,11 +879,11 @@ def refusal_reason(cmd, error, denied=None) -> str:
         why = why.split(":")[0].strip() or "denied"
     # The client sent the keys but the field does not show the text (public
     # #1368): the line ran and failed, so the task stops; it did not "not run".
-    did = "failed" if why.startswith(POSTED_BUT_FAILED) else "did not run"
+    did = "failed" if why.startswith(POSTED_BUT_FAILED) and error_code(why) != "app_busy" else "did not run"
     return redact(f"{line} {did}: {why}")[:280]
 
 
-POSTED_BUT_FAILED = ("typed_text_not_seen", "type_not_delivered")
+POSTED_BUT_FAILED = ("typed_text_not_seen", "type_not_delivered", "app_not_responding")
 
 
 def _host(link: str) -> str:
@@ -974,7 +1006,7 @@ def guess_hint(guess: str | None) -> str:
     return f' The app looked for a close match: did you mean "{guess}"? If that is the app the user meant, write open "{guess}".'
 
 
-def not_installed(name: str, guess: str | None = None) -> str:
+def not_installed(name: str, guess: str | None = None, platform: str | None = "macos") -> str:
     """The stop reason when a Drive `open` found no app, even after its recovery turn."""
     shown = name.strip()[:80] or "that app"
     if guess:
@@ -982,7 +1014,7 @@ def not_installed(name: str, guess: str | None = None) -> str:
             f"I could not find an app called “{shown}”; did you mean “{guess}”? "
             "Freefall does not search the web or download apps for it."
         )
-    return f"No app named “{shown}” is on this Mac. Freefall does not search the web or download apps for it."
+    return f"No app named “{shown}” is on {this_computer(platform)}. Freefall does not search the web or download apps for it."
 
 
 def recoverable(error, mode):
@@ -1002,9 +1034,45 @@ def recoverable(error, mode):
 # approved point again to focus the field; read_only_field, refused before any
 # focus or key; not_selected, at most one click at the centre of the file name
 # the line was approved for, which selected nothing), or posted nothing at all
-# (inside_control: refused before the click). They keep their RECOVERY_HINTS
+# (inside_control and ambiguous_element: refused before the click). They keep their RECOVERY_HINTS
 # hint; DRIVE_RECOVERABLE is the open-not-found path with its own hint.
-DRIVE_RETRYABLE = frozenset({"input_not_focused", "read_only_field", "inside_control", "not_selected"})
+# elevated_target: Windows would have dropped the input, so none was sent.
+DRIVE_RETRYABLE = frozenset(
+    {
+        "input_not_focused",
+        "read_only_field",
+        "inside_control",
+        "not_selected",
+        "ambiguous_element",
+        "elevated_target",
+        "app_busy",
+    }
+)
+
+
+def failed_partway(error) -> str | None:
+    """The feedback for a Windows element line that failed while the app was
+    handling it ("uia: Invoke: ..."), or that it did not answer in time
+    ("this may or may not have worked"), else None. The control may have done
+    it (a dialog closed under the call), so it is never repeated unseen and a
+    send in it counts as sent."""
+    if error_code(error) != "uia" and not ("may or may not have" in str(error) and "app_not_responding" in str(error)):
+        return None
+    return (
+        "the app reported an error while it handled that line, and it may have been done all the same. Look at the "
+        "new screenshot and element list first: go on if it worked, and only if it plainly did not, do it another way."
+    )
+
+
+def typed_partway(error, cmd) -> bool:
+    """Whether a Windows type line that failed may have sent a Return all the
+    same: some of it went out, or the box shows none of a text with a line
+    break in it (a chat box is empty again after a send)."""
+    if not isinstance(error, str) or not error.startswith(POSTED_BUT_FAILED):
+        return False
+    if any(part in error for part in ("only a part of the text", "took only the first", "the rest was not typed")):
+        return True
+    return in_parts(cmd) and "did not change" in error
 
 
 def in_parts(cmd):
@@ -1080,7 +1148,9 @@ def task_mode(brain) -> str:
 class SessionBrain(Brain):
     recording: Recording | None = None
     _recoveries = 0
+    _stale_numbers = 0  # numbered lines in a row that found their control changed
     _refused_line = None  # the last action line, when the client refused it
+    _named: tuple[dict, ...] = ()  # see `raw`
     stops_on_refused_line = False  # _dispatch below stops or recovers on each line
     # Planner turns of the last refused line and of the last line that ran:
     # a turn whose last line was refused counts as refused even when a line
@@ -1137,33 +1207,22 @@ class SessionBrain(Brain):
         rid = f"d_{s.drive_serial:04d}"
         task_id = str(s.current)  # a string on the wire, as the app's task.updated id is read
         self._log("drive_asked", task_id=task_id, request_id=rid, reason=reason, verb=cmd.verb)
-        loop = asyncio.get_running_loop()
-        # The wait is the user's: the task's time limit (the session's and
-        # this brain's own turn clock) stops while the ask is open and goes on
-        # with what was left after it.
-        deadline = s.task_deadline
-        left = None
-        if deadline is not None and not deadline.expired() and deadline.when() is not None:
-            left = max(0.0, deadline.when() - loop.time())
-            deadline.reschedule(None)
-        asked_at = loop.time()
         s.drive_open = rid
         try:
-            answer = await s.request(
-                rid,
-                "drive.request",
-                DRIVE_ASK_TIMEOUT_S,
-                request_id=rid,
-                task_id=task_id,
-                reason=reason,
-                summary=DRIVE_ASKS[reason],
-                countdown_s=DRIVE_ASK_TIMEOUT_S,
-            )
+            # The wait is the user's, not the task's.
+            with s.users_time(self.cfg):
+                answer = await s.request(
+                    rid,
+                    "drive.request",
+                    DRIVE_ASK_TIMEOUT_S,
+                    request_id=rid,
+                    task_id=task_id,
+                    reason=reason,
+                    summary=DRIVE_ASKS[reason],
+                    countdown_s=DRIVE_ASK_TIMEOUT_S,
+                )
         finally:
             s.drive_open = None
-            if left is not None and not deadline.expired():
-                deadline.reschedule(loop.time() + left)
-            self.cfg.max_seconds += loop.time() - asked_at  # this task's brain only
         by = s.drive_by.pop(rid, None) or ("button" if answer is not None else "timeout")
         consent = bool(s.consent) and "drive" in s.modes
         approved = answer is True and consent
@@ -1184,8 +1243,7 @@ class SessionBrain(Brain):
         self.executor.drive_task = grant
         self.cfg.background = False  # system shortcuts are Drive lines now; the gate still checks each
         for hints in (self.hints, self.private_hints):
-            while BACKGROUND_HINT in hints:
-                hints.remove(BACKGROUND_HINT)
+            hints[:] = [h for h in hints if not is_background_hint(h)]
 
     def carry_drive(self, replayed) -> None:
         """A routine handing off to the planner (Session.plan, only there):
@@ -1327,7 +1385,7 @@ class SessionBrain(Brain):
         """A line the Windows app refused for another window in front, after
         it may have sent part of it (a Return in a typed text can have gone
         out): a send in it counts as sent, so the next send there asks."""
-        if super()._may_have_sent(cmd, error):
+        if super()._may_have_sent(cmd, error) or failed_partway(error) or typed_partway(error, cmd):
             return True
         return bool(covered(error, cmd, self.executor.s)) and in_parts(cmd)
 
@@ -1398,7 +1456,8 @@ class SessionBrain(Brain):
         without one). None when the client has no `ax.query`, no answer, or
         read no app (Private mode with nothing bound) or another app than the
         one in front (a session bound to its target while the task works in
-        another app): nothing was read about the app on screen."""
+        another app): nothing was read about the app on screen.
+        `controls_partial` says that the read left something out."""
         s = self.executor.s
         if "ax.query" not in getattr(s, "capabilities", ()):
             return None
@@ -1416,6 +1475,7 @@ class SessionBrain(Brain):
         shown = getattr(latest, "app", None)
         if elements is None or not app or (front and app != front and app != shown):
             return None
+        self.controls_partial = bool(getattr(s, "ax_partial", False))
         return elements
 
     def supports_ocr_named(self) -> bool:
@@ -1922,6 +1982,13 @@ class SessionBrain(Brain):
             elif held_back(error, s, frame):
                 pass  # the next turn waits for the pictures, at most frames_held_max_s
             elif error == "stale_target":
+                self._stale_numbers += cmd.verb in ELEMENT_VERBS
+                clicks = task_mode(self) != "background" or resolve_platform(s.platform) != "linux"
+                if self._stale_numbers >= 2 and clicks:
+                    # A dialog or a list that never rests has changed again by
+                    # the time the planner answers. Linux takes no click in
+                    # the background: there the number is all there is.
+                    self.feedback.append(STALE_NUMBERS)
                 if not await s.ring.wait_for(lambda f: f.seq > frame.seq, 5):
                     self.killswitch.trigger("no fresh frame")
             elif (why := covered(error, cmd, s)) and self._count_refusal() < MAX_RECOVERIES:
@@ -1930,6 +1997,13 @@ class SessionBrain(Brain):
                 self._refused_may_have_run = in_parts(cmd)
                 seen = s.ring.newest()
                 if in_parts(cmd) and not await s.ring.wait_for(lambda f: f.seq > seen.seq, 5):
+                    self.killswitch.trigger("no fresh frame")
+            elif (partway := failed_partway(error)) and self._count_refusal() < MAX_RECOVERIES:
+                self._recoveries += 1
+                self.feedback.append(f"{cmd.raw} failed: {partway}")
+                self._refused_may_have_run = True
+                seen = s.ring.newest()
+                if seen is not None and not await s.ring.wait_for(lambda f: f.seq > seen.seq, 5):
                     self.killswitch.trigger("no fresh frame")
             elif task_mode(self) == "drive" and error_code(error) in DRIVE_RECOVERABLE:
                 # Drive: one recovery turn per name not found, never a loop.
@@ -1943,7 +2017,7 @@ class SessionBrain(Brain):
                     )
                 else:
                     name = self._not_found[1] if self._not_found else cmd.args["text"]
-                    self.killswitch.trigger(not_installed(name, did_you_mean(error) or self._guess))
+                    self.killswitch.trigger(not_installed(name, did_you_mean(error) or self._guess, s.platform))
             elif self.drive_can_ask() and (reason := DRIVE_NEEDS.get(error_code(error))):
                 # Background: only Drive can do this step. Ask once for this
                 # task; the step is planned again after a yes, never replayed.
@@ -1977,7 +2051,7 @@ class SessionBrain(Brain):
                     else:
                         note += f" The text is inside: {inside}."
                 self.feedback.append(note)
-            elif self._repeat_blocked and (why or hint):
+            elif self._repeat_blocked and (why or partway or hint):
                 # The repeat guard already skipped a line of this turn, a third
                 # copy of the last two: the turn ends as stuck with its reason.
                 pass
@@ -1993,6 +2067,7 @@ class SessionBrain(Brain):
                 self._ran_turn_no = self._turn_no  # starts the count over once its turn ends unrefused
             else:
                 self._recoveries = 0
+            self._stale_numbers = 0
             self._refused_line = None
             self._not_found = None  # a line ran: a later name not found gets its own recovery turn
             if self.recording is not None and timing.extra.get("verdict") in ("allow", "confirm"):
@@ -2036,7 +2111,7 @@ class SessionBrain(Brain):
         self._done_summary = None
         self._refused_turn = True
         self.interrupt("command rejected")
-        self.killswitch.trigger(not_installed(self._not_found[1], self._guess))
+        self.killswitch.trigger(not_installed(self._not_found[1], self._guess, self.executor.s.platform))
         return True
 
     def refuses_long_type(self, cmd, timing, assessment) -> bool:
@@ -2062,7 +2137,7 @@ class SessionBrain(Brain):
         self._done_summary = None
         self._refused_turn = True
         self.interrupt("command rejected")
-        if self._recoveries < MAX_RECOVERIES:
+        if self._count_refusal() < MAX_RECOVERIES:
             self._recoveries += 1
             self.feedback.append(why)
         else:
@@ -2415,7 +2490,19 @@ class SessionBrain(Brain):
         if held:
             self._log("say_quiet", status=result.status, held=len(held), shown=len(shown))
 
-    async def raw(self, lines, untasked=True, *, frame=None, check=None):
+    def _plan(self, cmd):
+        """The controls the caller of `raw` found where a pointer line lands
+        are targets too: with the whole screen shared there is often no
+        element table, and coordinates do not say that they are a Send
+        button. One more target can only add a reason to ask."""
+        plan = super()._plan(cmd)
+        self.gate.lands_on = ()
+        if self._named and cmd.verb in ("click", "double", "drag"):
+            plan["targets"] = [*plan["targets"], *self._named]
+            self.gate.lands_on = tuple(t for t in plan["targets"] if t)
+        return plan
+
+    async def raw(self, lines, untasked=True, *, frame=None, check=None, named=()):
         """Run command lines the caller wrote (MCP act, Live act, Insert,
         Instant) through the gate and the client. `untasked`: no task text
         stands behind them, so a pixel line on no known element asks when the
@@ -2424,7 +2511,10 @@ class SessionBrain(Brain):
         lines were mapped on (Instant's pointer), else the newest. `check`:
         called with the element table the lines were parsed with, before any
         line runs; it raises to send none of them (an instant named press
-        whose control the table no longer names alone)."""
+        whose control the table no longer names alone). `named`: what the
+        caller already knows is under these lines, as element dicts (Live
+        finds a control by name and sends its centre)."""
+        self._named = tuple({k: v for k in ("role", *TEXT_KEYS) if (v := _clean_text(el.get(k)))} for el in named)
         if frame is None:
             frame = self.ring.newest()
         if not frame or not lines:
@@ -2447,8 +2537,16 @@ class SessionBrain(Brain):
         if check is not None:
             check(table)
         commands = [parse_line(line, width=frame.width, height=frame.height, elements=table) for line in lines]
-        if any(not isinstance(c, Command) or "\n" in line or "\r" in line for c, line in zip(commands, lines)):
-            raise ValueError("invalid command batch")
+        # One line that cannot be read refuses the whole batch before anything
+        # runs, and the caller hears which line and why, to fix only that one.
+        for n, (cmd, line) in enumerate(zip(commands, lines), 1):
+            if "\n" in line or "\r" in line:
+                why = "it holds a line break"
+            elif not isinstance(cmd, Command):
+                why = getattr(cmd, "reason", "") or "it is not a command"
+            else:
+                continue
+            raise ValueError(f"invalid command batch: line {n} of {len(lines)} could not be read ({why}); none ran")
         self.task = "Direct commands"
         self._step_start_t = self.clock.now()  # a `wait` in this batch counts from its own lines
         # The gate names what a pixel click lands on from this table (a

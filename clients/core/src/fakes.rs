@@ -5,6 +5,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::Duration;
 
 use crate::backend::{Accessibility, AxAction, Backends, Capture, Frame, Input};
 use crate::plan::{Held, PlannedEvent};
@@ -24,6 +25,10 @@ pub struct FakeCapture {
     /// The owner the next frames report (Private mode). None = full screen.
     pub owner: Option<TargetBinding>,
     pub grabs: Rc<RefCell<u32>>,
+    /// Every grab fails with this error while it is set (a device reset).
+    pub grab_fail: Rc<RefCell<Option<String>>>,
+    /// Why the user's screen is away (`Capture::screen_away`).
+    pub away: Rc<RefCell<Option<&'static str>>>,
     /// Windows the fake reports as password managers (global points).
     pub password_managers: Rc<RefCell<Vec<[f64; 4]>>>,
     /// The target pid each password manager read was scoped to.
@@ -40,6 +45,17 @@ pub struct FakeCapture {
     pub shows_input: Rc<RefCell<bool>>,
     /// The input fake's log, for `shows_input` (set by `backends`).
     pub posted: Option<PostedLog>,
+    /// The age the next frames report (`Frame::age`).
+    pub age: Rc<RefCell<Option<Duration>>>,
+    /// How many times the window list was read.
+    pub window_reads: Rc<RefCell<u32>>,
+    /// Where the display is now, when it moved.
+    pub moved_to: Rc<RefCell<Option<[f64; 2]>>>,
+    /// The display is gone, or goes while the next grab runs.
+    pub unplugged: Rc<RefCell<bool>>,
+    pub unplugs_during_grab: Rc<RefCell<bool>>,
+    /// What the next grab has to say for the log (`Capture::notes`).
+    pub notes: Rc<RefCell<Vec<String>>>,
 }
 
 impl FakeCapture {
@@ -55,6 +71,8 @@ impl FakeCapture {
             windows: Rc::default(),
             owner: None,
             grabs: Rc::new(RefCell::new(0)),
+            grab_fail: Rc::default(),
+            away: Rc::default(),
             password_managers: Rc::default(),
             password_manager_targets: Rc::default(),
             plans: Rc::default(),
@@ -62,6 +80,12 @@ impl FakeCapture {
             hidden: Rc::default(),
             shows_input: Rc::default(),
             posted: None,
+            age: Rc::default(),
+            window_reads: Rc::default(),
+            moved_to: Rc::default(),
+            unplugged: Rc::default(),
+            unplugs_during_grab: Rc::default(),
+            notes: Rc::default(),
         }
     }
 }
@@ -73,18 +97,23 @@ impl Default for FakeCapture {
 }
 
 impl Capture for FakeCapture {
+    fn screen_away(&self) -> Option<&'static str> {
+        *self.away.borrow()
+    }
     fn displays(&self) -> Vec<DisplayInfo> {
         vec![self.display.clone()]
     }
     fn display_bounds(&self, display: u32) -> Option<[f64; 4]> {
-        (display == self.display.id).then_some([
-            self.display.origin[0],
-            self.display.origin[1],
+        let [x, y] = self.moved_to.borrow().unwrap_or(self.display.origin);
+        (display == self.display.id && !*self.unplugged.borrow()).then_some([
+            x,
+            y,
             self.display.width_pt,
             self.display.height_pt,
         ])
     }
     fn windows(&self) -> Vec<WindowInfo> {
+        *self.window_reads.borrow_mut() += 1;
         self.windows.borrow().clone()
     }
     fn password_manager_windows(&self) -> Vec<[f64; 4]> {
@@ -94,8 +123,18 @@ impl Capture for FakeCapture {
         self.password_manager_targets.borrow_mut().push(target_pid);
         self.password_manager_windows()
     }
+    fn notes(&mut self) -> Vec<String> {
+        self.notes.take()
+    }
     fn grab(&mut self, _display: u32, plan: &CapturePlan) -> Result<Frame, String> {
         *self.grabs.borrow_mut() += 1;
+        if self.unplugs_during_grab.take() {
+            *self.unplugged.borrow_mut() = true;
+            return Err("capture: unknown display".into());
+        }
+        if let Some(e) = self.grab_fail.borrow().clone() {
+            return Err(e);
+        }
         self.plans.borrow_mut().push(plan.clone());
         let opened: Vec<[f64; 4]> = self.opens_during_grab.borrow_mut().drain(..).collect();
         self.password_managers.borrow_mut().extend(opened);
@@ -118,6 +157,7 @@ impl Capture for FakeCapture {
             width: FIXTURE_SIZE[0],
             height: FIXTURE_SIZE[1],
             owner,
+            age: *self.age.borrow(),
         })
     }
 }
@@ -133,6 +173,8 @@ pub struct FakeAccessibility {
     /// Every `act` call fails with this error while it is set (a read-only
     /// field, no press action, a dead bus).
     pub act_fail: Rc<RefCell<Option<String>>>,
+    /// Reads leave something out (`Accessibility::cut_short`).
+    pub cut_short: Rc<RefCell<bool>>,
 }
 
 impl Accessibility for FakeAccessibility {
@@ -142,6 +184,9 @@ impl Accessibility for FakeAccessibility {
             return Err(e);
         }
         Ok(self.tree.borrow().clone())
+    }
+    fn cut_short(&self) -> bool {
+        *self.cut_short.borrow()
     }
     fn act(&mut self, _target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String> {
         if let Some(e) = self.act_fail.borrow().clone() {
@@ -167,6 +212,8 @@ pub struct FakeInput {
     /// Every release, with what it let go of.
     pub released: Rc<RefCell<Vec<Vec<String>>>>,
     pub fail_after: Rc<RefCell<Option<usize>>>,
+    /// Every `Input::allow_secure`, one per post.
+    pub allowed_secure: Rc<RefCell<Vec<bool>>>,
     /// Every `frame_sent` call, as (seq, oldest kept).
     pub frames_sent: Rc<RefCell<Vec<(u32, u32)>>>,
     /// Every `check_frame` call, by seq.
@@ -179,6 +226,9 @@ pub struct FakeInput {
 impl Input for FakeInput {
     fn name(&self) -> &'static str {
         "fake"
+    }
+    fn allow_secure(&mut self, yes: bool) {
+        self.allowed_secure.borrow_mut().push(yes);
     }
     fn post(
         &mut self,
@@ -254,6 +304,7 @@ impl ProcessProbe for FakeProbe {
 pub struct FakeHandles {
     pub windows: Rc<RefCell<Vec<WindowInfo>>>,
     pub grabs: Rc<RefCell<u32>>,
+    pub grab_fail: Rc<RefCell<Option<String>>>,
     pub tree: Rc<RefCell<Vec<AxNode>>>,
     pub acted: Rc<RefCell<Vec<(String, AxAction)>>>,
     pub ax_reads: Rc<RefCell<Vec<TargetBinding>>>,
@@ -273,6 +324,14 @@ pub struct FakeHandles {
     pub opens_during_grab: Rc<RefCell<Vec<[f64; 4]>>>,
     pub hidden: Rc<RefCell<Vec<Vec<[f64; 4]>>>>,
     pub shows_input: Rc<RefCell<bool>>,
+    pub age: Rc<RefCell<Option<Duration>>>,
+    pub window_reads: Rc<RefCell<u32>>,
+    pub moved_to: Rc<RefCell<Option<[f64; 2]>>>,
+    pub notes: Rc<RefCell<Vec<String>>>,
+    pub unplugged: Rc<RefCell<bool>>,
+    pub unplugs_during_grab: Rc<RefCell<bool>>,
+    pub ax_cut_short: Rc<RefCell<bool>>,
+    pub allowed_secure: Rc<RefCell<Vec<bool>>>,
 }
 
 /// Fake backends. `target` makes the fake capture report frames from that
@@ -295,6 +354,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
     let handles = FakeHandles {
         windows: capture.windows.clone(),
         grabs: capture.grabs.clone(),
+        grab_fail: capture.grab_fail.clone(),
         tree: ax.tree.clone(),
         acted: ax.acted.clone(),
         ax_reads: ax.reads.clone(),
@@ -314,6 +374,14 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
         opens_during_grab: capture.opens_during_grab.clone(),
         hidden: capture.hidden.clone(),
         shows_input: capture.shows_input.clone(),
+        age: capture.age.clone(),
+        window_reads: capture.window_reads.clone(),
+        moved_to: capture.moved_to.clone(),
+        unplugged: capture.unplugged.clone(),
+        notes: capture.notes.clone(),
+        unplugs_during_grab: capture.unplugs_during_grab.clone(),
+        ax_cut_short: ax.cut_short.clone(),
+        allowed_secure: input.allowed_secure.clone(),
     };
     (
         Backends {

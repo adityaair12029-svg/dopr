@@ -24,7 +24,7 @@
   "x-modes": ["dry-run", "background", "drive", "guide"],
   "x-default-mode": "dry-run",
   "x-capabilities": ["ax.query", "ax.elements", "ax.hit", "live", "voice.out", "draw", "draw.visible", "routines", "say.stream", "drive.ask", "target.switch", "activity.log", "ax.focus", "ax.ocr"],
-  "x-client-errors": ["stale_target", "no_frame_mapping", "no_target_app", "off_target_window", "off_target_element", "system_prompt_in_front", "read_only_field", "not_selected", "file_window_unreachable", "covered_by_window", "element_disabled", "background_focus", "bad_command", "draw_limit", "draw_secure_field", "draw_paused", "secure_field"],
+  "x-client-errors": ["stale_target", "no_frame_mapping", "no_target_app", "off_target_window", "off_target_element", "ambiguous_element", "system_prompt_in_front", "read_only_field", "not_selected", "file_window_unreachable", "covered_by_window", "element_disabled", "background_focus", "background_click", "background_drag", "other_window", "single_line_text_box", "app_not_responding", "elevated_target", "bad_command", "draw_limit", "draw_secure_field", "draw_paused", "secure_field"],
   "x-observed-via": ["ax-press", "ax-focus", "ax-insert", "ax-value", "ax-confirm", "ax-select", "pid-events", "hid-events", "dry-run", "noop", "overlay"],
   "x-draw": {
     "description": "Drawing on the user's screen: shapes, ink and the written answer card, sent as ordinary computer.commands lines (acknowledged with observed.via overlay, never posting input) in every mode, Guide included. The brain sends the lines below only to clients whose session.create capabilities include draw; without it only point and the four v1 lines (circle X Y R, arrow X1 Y1 X2 Y2, highlight X Y W H, clear) go out. draw.visible: the client lets its drawing layer into the frames it sends, so the model sees its own marks. Coordinates are frame pixels; #N is an element of the named table (WireCommand.element) and the drawing follows that element. The macOS client implements all of it.",
@@ -372,6 +372,7 @@
         "query_id": {"type": "string"},
         "app": {"type": ["string", "null"]},
         "elements": {"type": "array", "items": {"$ref": "#/$defs/AXElement"}},
+        "truncated": {"type": "boolean", "description": "The read failed or left something out: a control that is not in elements is unknown, not absent."},
         "windows": {"type": "array", "description": "The app's normal-layer windows.", "items": {"$ref": "#/$defs/Rect"}},
         "covers": {"type": "array", "description": "Every window that can put something in front of the app: its windows on every layer (alerts, sheets, panels) and system permission, password and save prompts; not the menu bar, the clock, the Dock, notifications or the client's own windows. The replan check skips a change outside them only when this is sent.", "items": {"$ref": "#/$defs/Rect"}},
         "frame": {"$ref": "#/$defs/Size"},

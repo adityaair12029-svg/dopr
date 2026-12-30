@@ -12,7 +12,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 
-use freefall_client_core::safety::{UserEvent, UserEventKind};
+use freefall_client_core::safety::{MONITOR_LOST_TAG, UserEvent, UserEventKind};
 
 pub const WM_KEYDOWN: u32 = 0x0100;
 pub const WM_KEYUP: u32 = 0x0101;
@@ -90,15 +90,29 @@ pub fn shutdown_monitor(
     true
 }
 
+/// How often both hooks are taken out and put in again, seconds. Windows
+/// removes a low-level hook that was slow to answer (a PC waking up, a long
+/// stall) without telling its program, so Esc twice would go unheard until
+/// the end of the run. There is no way to ask; putting them in again is the
+/// documented cure, and doing so takes well under a millisecond.
+pub const RENEW_S: f64 = 2.0;
+
+/// Put the hooks in again: the old ones come out first, so one key press is
+/// never heard twice. None: Windows would not take them, and the caller must
+/// stop the run, because nobody listens for Esc any more.
+pub fn renew<H>(old: H, remove: impl FnOnce(H), install: impl FnOnce() -> Option<H>) -> Option<H> {
+    remove(old);
+    install()
+}
+
 /// When the hook thread dies, Esc twice can no longer be seen: the session
-/// stops as if the user pressed it (fail-safe), and the run ends.
-pub fn hooks_lost(t: f64) -> [UserEvent; 2] {
-    let esc = |t| UserEvent {
+/// stops as if the user pressed it (fail-safe), and the run says why.
+pub fn hooks_lost(t: f64) -> [UserEvent; 1] {
+    [UserEvent {
         kind: UserEventKind::KeyDown { escape: true },
-        tag: 0,
+        tag: MONITOR_LOST_TAG,
         t,
-    };
-    [esc(t), esc(t + 0.01)]
+    }]
 }
 
 /// Input that stops a typed line in drive mode: a key or button press or a
@@ -151,6 +165,26 @@ mod tests {
     use freefall_client_core::safety::{Decision, InputArbiter};
 
     #[test]
+    fn the_hooks_come_out_before_they_go_in_again() {
+        let log = std::cell::RefCell::new(Vec::new());
+        let renewed = renew(
+            1,
+            |h| log.borrow_mut().push(format!("out {h}")),
+            || {
+                log.borrow_mut().push("in 2".into());
+                Some(2)
+            },
+        );
+        assert_eq!(renewed, Some(2));
+        assert_eq!(
+            *log.borrow(),
+            ["out 1", "in 2"],
+            "never two at once: one Esc would count twice"
+        );
+        assert_eq!(renew(1, |_| {}, || None), None, "the caller stops the run");
+    }
+
+    #[test]
     fn user_escape_twice_kills_and_agent_input_is_ignored() {
         let mut a = InputArbiter::new();
         let esc = |t| keyboard(WM_KEYDOWN, VK_ESCAPE, 0, t).unwrap();
@@ -177,6 +211,11 @@ mod tests {
         let mut a = InputArbiter::new();
         let d: Vec<Decision> = hooks_lost(5.0).into_iter().map(|e| a.observe(e, false)).collect();
         assert_eq!(d.last(), Some(&Decision::KillAll), "losing the hooks stops the session");
+        assert_eq!(a.kill.reason(), Some(freefall_client_core::safety::MONITOR_LOST));
+        assert!(
+            hooks_lost(5.0).iter().all(counts_as_user_input),
+            "typing stops at it too"
+        );
     }
 
     #[test]

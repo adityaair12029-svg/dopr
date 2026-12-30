@@ -2,9 +2,17 @@
 //!
 //! ```text
 //! freefall-windows [--fake] [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
-//!                  [--mode dry-run|background|guide] [--private NAME] [--seconds N]
-//!                  [--yes] [--show-password-managers]
+//!                  [--mode dry-run|background|guide|drive --drive-consent] [--private NAME] [--seconds N]
+//!                  [--voice | --voice-file WAV] [--live [--live-provider SPEC] [--speak]]
+//!                  [--display N] [--confirm ask|deny] [--yes] [--show-password-managers]
 //! ```
+//!
+//! A task is typed (`--text`), spoken (`--voice`: the microphone until Enter
+//! or the end of input; `--voice-file`: a WAV file) or Live (`--live`: the
+//! screen and the microphone stream to the Live model until Enter, Esc twice
+//! or `--seconds`). Drive posts real input and needs `--drive-consent`.
+//! Confirmations are denied unless `--confirm ask`: then each one is printed
+//! as a `confirm-request:` line and answered by a `yes` line on stdin.
 //!
 //! Password manager windows are blacked out of every frame unless
 //! `--show-password-managers` is given.
@@ -22,9 +30,23 @@ use crate::disclosure;
 use crate::fakes;
 use crate::owner;
 use crate::privacy::{CaptureScope, TargetBinding, WindowInfo, private_display};
-use crate::protocol::{BrainEvent, DEFAULT_BRAIN_URL, DisplayInfo, Mode};
+use crate::protocol::{BrainEvent, CommandResult, DEFAULT_BRAIN_URL, DisplayInfo, Mode};
+use crate::safety::MONITOR_LOST;
 use crate::session::{ANOTHER_FREEFALL, Client, ClientConfig, UserMonitor};
 use crate::transport::{Transport, WsTransport};
+use crate::typed::without_typed_text;
+use crate::ui::{AnswerSource, AudioSource, UiObserver};
+use crate::voice::{self, AudioSink, Control, OpenMic};
+use std::rc::Rc;
+
+/// Where a spoken task comes from.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Voice {
+    /// The default microphone, until Enter (or the end of input).
+    Mic,
+    /// A WAV file, played in real time.
+    File(String),
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Args {
@@ -37,9 +59,57 @@ pub struct Args {
     /// Accept the recipients the run names without being asked (real runs
     /// ask in the terminal before the first frame).
     pub yes: bool,
+    /// Push to talk instead of `--text`.
+    pub voice: Option<Voice>,
+    /// Live mode instead of a task.
+    pub live: bool,
+    pub live_provider: Option<String>,
+    /// Play the Live model's voice.
+    pub speak: bool,
+    /// The user allowed Drive (real clicks and keys) for this run.
+    pub drive_consent: bool,
+    /// Ask about each confirmation (stdout line, stdin answer) instead of denying.
+    pub confirm_ask: bool,
     /// Send password manager windows as they are (`--show-password-managers`);
     /// by default every frame blacks them out.
     pub show_password_managers: bool,
+    /// Full screen: the display to share, by its number. None: display 1.
+    pub display: Option<u32>,
+}
+
+/// The flags of these clients that take a value, and those that take none:
+/// one of them where a value belongs means the value was forgotten.
+const VALUE_FLAGS: [&str; 10] = [
+    "--brain",
+    "--text",
+    "--mode",
+    "--private",
+    "--seconds",
+    "--voice-file",
+    "--live-provider",
+    "--confirm",
+    "--max-width",
+    "--display",
+];
+const PLAIN_FLAGS: [&str; 10] = [
+    "--fake",
+    "--yes",
+    "--voice",
+    "--live",
+    "--speak",
+    "--drive-consent",
+    "--show-password-managers",
+    "--help",
+    "-h",
+    VERSION_FLAG,
+];
+const VERSION_FLAG: &str = "--version";
+/// The longest `--private` name, as the brain's own limit for an app name.
+const PRIVATE_MAX: usize = 256;
+
+/// Whether `flag` is followed by its value.
+pub fn takes_value(flag: &str) -> bool {
+    VALUE_FLAGS.contains(&flag)
 }
 
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -51,11 +121,24 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         fake: false,
         seconds: 30,
         yes: false,
+        voice: None,
+        live: false,
+        live_provider: None,
+        speak: false,
+        drive_consent: false,
+        confirm_ask: false,
         show_password_managers: false,
+        display: None,
     };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
-        let mut value = || it.next().cloned().ok_or(format!("{flag} needs a value"));
+        let mut value = || {
+            it.next()
+                .filter(|v| !v.trim().is_empty() || flag == "--text") // said below, in its own words
+                .filter(|v| !takes_value(v) && !PLAIN_FLAGS.contains(&v.as_str()))
+                .cloned()
+                .ok_or(format!("{flag} needs a value"))
+        };
         match flag.as_str() {
             "--brain" => a.brain = value()?,
             // Given twice, the first request or app was dropped without a word
@@ -66,25 +149,73 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--private" if a.private.is_some() => {
                 return Err("--private was given more than once: a run shares one app".into());
             }
-            "--private" => a.private = Some(value()?),
+            "--private" => {
+                let name = value()?;
+                if name.chars().count() > PRIVATE_MAX {
+                    return Err(format!(
+                        "--private needs an app name or path of at most {PRIVATE_MAX} characters"
+                    ));
+                }
+                a.private = Some(name);
+            }
             "--seconds" => a.seconds = value()?.parse().map_err(|_| "seconds must be a number")?,
             "--fake" => a.fake = true,
             "--yes" => a.yes = true,
+            "--voice" => a.voice = Some(Voice::Mic),
+            "--voice-file" => a.voice = Some(Voice::File(value()?)),
+            "--live" => a.live = true,
+            "--live-provider" => a.live_provider = Some(value()?),
+            "--speak" => a.speak = true,
+            "--drive-consent" => a.drive_consent = true,
+            "--confirm" => {
+                a.confirm_ask = match value()?.as_str() {
+                    "ask" => true,
+                    "deny" => false,
+                    _ => return Err("confirm is ask or deny".into()),
+                }
+            }
             "--show-password-managers" => a.show_password_managers = true,
+            "--display" if a.display.is_some() => {
+                return Err("--display was given more than once: a run shares one display".into());
+            }
+            "--display" => {
+                a.display = Some(
+                    value()?
+                        .parse()
+                        .ok()
+                        .filter(|n| *n > 0)
+                        .ok_or("--display needs the number of a display, for example --display 2")?,
+                );
+            }
             "--help" | "-h" => return Err(USAGE.into()),
+            VERSION_FLAG => return Err(VERSION_FLAG.into()),
+            // The brain's flags. The value may be a mistyped key: not repeated.
+            f if ["--provider", "--model"].contains(&f.split('=').next().unwrap_or(f)) => return Err(MODEL_FLAG.into()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
     }
-    // TODO(drive): drive stays refused until (1) a consent flow exists and
-    // (2) the drive fixes from the #55 review have run on a real Windows
-    // desktop: held keys left out of the modifier guard and released on Esc
-    // twice, takeover, a cut-short SendInput and exit (plan::Held,
-    // Input::release_all, Client's Drop); takeover firing while a batch runs
-    // (Client::poll_user before every command); drive points and keys
-    // refused outside the target in Private mode (keys::require_on_target).
-    // All are built and tested with fakes; none has run on Windows yet.
-    if a.mode == Mode::Drive {
-        return Err("drive mode needs the app's consent flow, which this headless client does not have".into());
+    // Drive posts real clicks and keys at the pointer the user also uses: it
+    // runs only with the user's explicit consent for this run (the tray asks
+    // in a dialog of its own; in a terminal, the flag is the answer). The
+    // drive fixes from the #55 review (held keys, takeover, Esc twice, a
+    // cut-short SendInput, Private-mode targets) run on the Windows desktop
+    // in tests/e2e_windows.rs.
+    if a.mode == Mode::Drive && !a.drive_consent {
+        return Err("drive mode posts real clicks and keys: add --drive-consent to allow it for this run".into());
+    }
+    if a.drive_consent && a.mode != Mode::Drive {
+        return Err("--drive-consent goes with --mode drive".into());
+    }
+    // With --live, --voice-file stands in for the microphone.
+    let tasks = [a.text.is_some(), a.voice.is_some() && !a.live, a.live]
+        .iter()
+        .filter(|t| **t)
+        .count();
+    if tasks > 1 {
+        return Err("give one of --text, --voice, --voice-file or --live".into());
+    }
+    if (a.live_provider.is_some() || a.speak) && !a.live {
+        return Err("--live-provider and --speak go with --live".into());
     }
     // Background acts only on a bound app, and only --private binds one: a full
     // screen session would answer every acting line with no_target_app (#1155).
@@ -94,7 +225,27 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     if a.text.as_ref().is_some_and(|text| text.trim().is_empty()) {
         return Err("--text needs a non-empty request".into());
     }
+    if a.display.is_some() && a.private.is_some() {
+        return Err("--display goes with the full screen: --private follows the app to its display".into());
+    }
     Ok(a)
+}
+
+/// `--display N` names no display there is: say which there are.
+fn no_such_display(wanted: u32, displays: &[DisplayInfo]) -> String {
+    let there: Vec<String> = displays
+        .iter()
+        .map(|d| {
+            format!(
+                "{} ({} x {} at {}, {})",
+                d.id, d.width_pt, d.height_pt, d.origin[0], d.origin[1]
+            )
+        })
+        .collect();
+    format!(
+        "display {wanted} is not connected, so nothing was shared. Choose one of: {}",
+        there.join("; ")
+    )
 }
 
 /// Platforms whose `--private` session starts on the display showing the
@@ -123,22 +274,56 @@ fn startup_private_display(
 const REPEATED_TEXT: &str = "--text was given more than once: this client takes one --text per run \
      (for several tasks, put them in one --text as a numbered list, one task per line)";
 
-pub const USAGE: &str = "usage: [--fake] [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--yes] [--show-password-managers]
-Without --text, check the brain connection and exit. The default mode is dry-run.
---fake uses a simulated desktop. It does not select an offline model.";
+const MODEL_FLAG: &str = "the brain picks the model, not this client: start the brain with --provider PROVIDER:MODEL \
+     (freefall-brain --provider openrouter:google/gemini-3.1-flash-lite), then point this client at it with --brain URL";
 
-/// Handle help and argument errors before opening any desktop backend.
-pub fn cli_args() -> Result<Args, i32> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    parse_args(&args).map_err(|message| {
+pub const USAGE: &str = "usage: [--fake] [--brain URL] [--text TEXT | --voice | --voice-file WAV | --live [--live-provider SPEC] [--speak]] [--mode dry-run|background|guide|drive --drive-consent] [--private NAME | --display N] [--seconds N] [--confirm ask|deny] [--yes] [--show-password-managers]
+Without --text, check the brain connection and exit. The default mode is dry-run.
+--fake uses a simulated desktop. It does not select an offline model.
+--version prints the version of this client.";
+
+/// This process's arguments. A file name on Linux can hold bytes that are no
+/// text at all: say so instead of stopping with a panic.
+pub fn args_from_env() -> Result<Vec<String>, String> {
+    unicode_args(std::env::args_os().skip(1))
+}
+
+fn unicode_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Vec<String>, String> {
+    args.map(|a| {
+        a.into_string()
+            .map_err(|_| "error: command-line arguments must be valid Unicode".to_string())
+    })
+    .collect()
+}
+
+/// What `--version` prints, from a client name such as `freefall-linux/0.4`:
+/// that name carries only the first two numbers.
+fn version_line(client_name: &str) -> String {
+    let name = client_name.split('/').next().unwrap_or(client_name);
+    format!("{name} {}", env!("CARGO_PKG_VERSION"))
+}
+
+/// Handle help, the version and argument errors before opening any desktop
+/// backend. `more_usage`: the lines of a client's own flags.
+pub fn parsed_or_exit(client_name: &str, args: Result<Vec<String>, String>, more_usage: &str) -> Result<Args, i32> {
+    args.and_then(|args| parse_args(&args)).map_err(|message| {
         if message == USAGE {
-            println!("{message}");
+            println!("{message}{more_usage}");
+            0
+        } else if message == VERSION_FLAG {
+            println!("{}", version_line(client_name));
             0
         } else {
-            eprintln!("{message}");
+            let more = if message.contains(USAGE) { more_usage } else { "" };
+            eprintln!("{message}{more}");
             2
         }
     })
+}
+
+/// [`parsed_or_exit`] for this process's arguments.
+pub fn cli_args(client_name: &str) -> Result<Args, i32> {
+    parsed_or_exit(client_name, args_from_env(), "")
 }
 
 /// The fake app instance `--private` binds to in fake runs.
@@ -147,11 +332,57 @@ pub const FAKE_TARGET: TargetBinding = TargetBinding {
     start_time: 1,
 };
 const TASK_TIMEOUT: &str = "timed out before the task ended";
+
+/// [`TASK_TIMEOUT`] with the limit that ran out and, in a terminal, how to
+/// raise it. The desktop app has no `--seconds` to name.
+fn timed_out(seconds: u64, terminal: bool) -> String {
+    let more = if terminal {
+        "; for a longer task, give --seconds a larger number"
+    } else {
+        ""
+    };
+    format!("{TASK_TIMEOUT} (the limit was {seconds} s{more})")
+}
+
+/// How a run says the shared app is gone, often because the request closed it.
+pub const APP_CLOSED: &str = "The app you shared has closed.";
+pub const APP_HIDDEN: &str = "The window you shared is minimized or closed, so Freefall can no longer see it.";
+/// Once the app is gone the brain may still have an answer on the way. After
+/// this long without a word from it, there is none.
+const LAST_WORD: Duration = Duration::from_secs(30);
+/// Tries for the first picture of a shared app, and the time between two: its
+/// window may still be opening.
+const FIRST_FRAME_TRIES: usize = 4;
+const FIRST_FRAME_POLL: Duration = Duration::from_millis(250);
+/// Brain errors that end a task (its status, and the errors around one). A
+/// session's other errors, such as `audio`, say nothing about why it stopped.
+const TASK_FAILURE: [&str; 9] = [
+    "error",
+    "task",
+    "timeout",
+    "instant",
+    "max_turns",
+    "stuck",
+    "unverified",
+    "agent_acting",
+    "acting_lock",
+];
 /// Brain errors that refuse the request itself: the model has no key, a
 /// scripted demo model was asked to act outside dry-run, or the model spec
 /// can never work (a vendor with no model, public #2487), or every item of
 /// a checklist is already checked (public #3591).
-const REFUSED_REQUEST: [&str; 4] = ["missing_key", "dry_run_only", "bad_config", "nothing_to_do"];
+/// Push-to-talk failures end the run too: nothing was transcribed, so no task will come.
+const REFUSED_REQUEST: [&str; 7] = [
+    "missing_key",
+    "dry_run_only",
+    "bad_config",
+    "nothing_to_do",
+    "audio",
+    "audio_empty",
+    "audio_busy",
+];
+/// The prefix of a confirmation question on stdout (the tray looks for it).
+pub const CONFIRM_PREFIX: &str = "confirm-request:";
 /// What a run without `--text` prints: it captured nothing.
 pub const NO_SCREEN_SENT: &str = "connected, no screen sent (no --text: connection check only)";
 /// Printed for a brain this launch did not start: it holds no token we
@@ -182,7 +413,7 @@ pub fn exit_code(result: Result<(), String>) -> i32 {
 pub const ANOTHER_FREEFALL_EXIT: i32 = 3;
 
 pub fn main(client_name: &str, real: fn() -> Result<Backends, String>) -> i32 {
-    let a = match cli_args() {
+    let a = match cli_args(client_name) {
         Ok(a) => a,
         Err(code) => return code,
     };
@@ -222,6 +453,17 @@ pub struct RunHooks {
     /// the bundled brain). None: the token a launcher put in the environment
     /// for this brain URL, if any (`owner::from_env`).
     pub owner_token: Option<String>,
+    /// Opens the microphone for `--voice` and `--live` (after consent).
+    pub mic: Option<OpenMic>,
+    /// Plays the Live model's voice (`--live --speak`).
+    pub speaker: Option<AudioSink>,
+    /// Lines from the launcher. None: stdin, read once a run needs it.
+    pub control: Option<Control>,
+    /// Launches apps, folders and URLs for `open` lines in Drive mode.
+    pub opener: Option<crate::session::Opener>,
+    /// A self-hosted vendor and the address the launcher gave its own brain
+    /// for it. The brain got it in its own environment, not in this one.
+    pub base_url: Option<(&'static str, String)>,
     /// Polled between brain messages: true once a window of the target was
     /// mapped or unmapped since the last poll (X11: minimized, or moved to
     /// another desktop). The run captures at once instead of at the next
@@ -242,6 +484,11 @@ impl RunHooks {
             user_events: Box::new(Vec::new),
             consent: None,
             owner_token: None,
+            mic: None,
+            speaker: None,
+            control: None,
+            opener: None,
+            base_url: None,
             window_changed: None,
         }
     }
@@ -267,7 +514,35 @@ pub fn run_with_output(
     client_name: &str,
     a: &Args,
     backends: Backends,
+    hooks: RunHooks,
+    output: impl FnMut(String),
+) -> Result<(), String> {
+    run_with_ui(client_name, a, backends, hooks, UiHooks::default(), output)
+}
+
+/// What an app UI adds to a run: a view of the session (labels, speech,
+/// drawings, confirmations) and the user's answers. Without it a run is the
+/// headless one: confirmations are denied.
+#[derive(Default)]
+pub struct UiHooks {
+    pub observer: Option<UiObserver>,
+    /// Set with `answers` to ask the user instead of denying.
+    pub answers: Option<AnswerSource>,
+    /// A voice session: no typed request; push-to-talk audio comes from here.
+    pub audio: Option<AudioSource>,
+    /// The user's explicit, revocable consent to Drive mode (the app's
+    /// Settings). The bare CLIs never set it and still refuse Drive.
+    pub drive_consent: bool,
+}
+
+/// [`run_with_output`] with a UI attached. The owner proof and the consent
+/// step are `hooks.owner_token` and `hooks.consent`, as for the binaries.
+pub fn run_with_ui(
+    client_name: &str,
+    a: &Args,
+    backends: Backends,
     mut hooks: RunHooks,
+    ui: UiHooks,
     mut output: impl FnMut(String),
 ) -> Result<(), String> {
     // Don't submit a task the client would abandon at once.
@@ -280,6 +555,9 @@ pub fn run_with_output(
     cfg.owner_token = hooks.owner_token.clone().or_else(|| owner::from_env(&a.brain));
     let verified = cfg.owner_token.is_some();
     cfg.mode = a.mode;
+    cfg.drive_consent = a.drive_consent;
+    cfg.live = a.live;
+    cfg.voice_out = a.live && a.speak && hooks.speaker.is_some();
     cfg.hide_password_managers = !a.show_password_managers;
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
@@ -303,11 +581,32 @@ pub fn run_with_output(
             binding: hooks.target,
             name: name.clone(),
         };
+    } else if let Some(display) = a.display {
+        // Never another screen than the one asked for. A run that only checks
+        // the connection captures nothing and may have the fake backends.
+        let captures = a.text.is_some() || a.voice.is_some() || a.live || ui.audio.is_some();
+        if captures && backends.capture.display_bounds(display).is_none() {
+            return Err(no_such_display(display, &backends.capture.displays()));
+        }
+        cfg.scope = CaptureScope::FullScreen { display };
     }
     let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
     let windows_probe = a.fake && a.text.is_none() && cfg.platform.as_deref() == Some("windows");
     let mut c = Client::new(cfg, t, backends);
+    c.cfg.drive_consent = ui.drive_consent || a.drive_consent;
+    let voice = ui.audio.is_some() && a.text.is_none();
     c.set_user_monitor(hooks.user_events);
+    let terminal = ui.observer.is_none();
+    if let Some(o) = ui.observer {
+        c.set_observer(o);
+    }
+    if let Some(audio) = ui.audio {
+        c.set_audio_source(audio);
+    }
+    if let Some(answers) = ui.answers {
+        c.cfg.confirm = crate::safety::ConfirmPolicy::Ask;
+        c.set_answer_source(answers);
+    }
     let created = c.start(Duration::from_secs(5))?;
     // The Windows Start menu check shows its stdout: only the missing key
     // hint, nothing else, and like any bare launch it sends no frame.
@@ -323,16 +622,21 @@ pub fn run_with_output(
     } else {
         output(format!("{NOT_VERIFIED} at {}", a.brain));
     }
+    let given = hooks.base_url.take();
+    let base_url = |vendor: &str| match &given {
+        Some((name, url)) if *name == vendor => Some(url.clone()),
+        _ => disclosure::env_base_url(vendor),
+    };
     // A brain on another machine gets every frame: named, never "this computer".
-    output(disclosure::line_for(&created, &disclosure::env_base_url, &a.brain));
+    output(disclosure::line_for(&created, &base_url, &a.brain));
     // No request, no frame: a bare launch (the Linux menu entry, the Windows
     // Start menu check) only checks the connection and sends no frame. The
     // binaries give such a run the fake backends, so no screen backend (on
     // Wayland, the screen-share dialog) is even opened.
-    let Some(text) = &a.text else {
+    if a.text.is_none() && a.voice.is_none() && !a.live && !voice {
         output(NO_SCREEN_SENT.into());
         return Ok(());
-    };
+    }
     // The brain has no key for its model: say how to fix it first, before the
     // consent question and the first capture (public #2555), instead of only
     // after both. The run goes on: instant commands ("scroll down", "type
@@ -345,30 +649,104 @@ pub fn run_with_output(
     if let Some(gate) = &mut hooks.consent {
         // A brain on another machine receives the screen itself, and its
         // servers are not on this computer whatever it reports.
-        let recipients = disclosure::recipients_for(&created, &disclosure::env_base_url, &a.brain);
+        let recipients = disclosure::recipients_for(&created, &base_url, &a.brain);
         // Keep reading the socket while the user reads the question: the
         // brain's keepalive closed a session left unread for about 40 s
         // (public #2555). Nothing read here is acted on before the yes.
         gate.check(&recipients, &mut output, &mut || c.keep_alive(KEEP_ALIVE_READ))?;
     }
-    let sent = c.capture_once()?;
+    // Stdin lines: the end of a push to talk or of Live, and confirmation
+    // answers. Read only after consent, which may read stdin itself.
+    let needs_control = a.confirm_ask || a.voice == Some(Voice::Mic) || (a.live && a.voice.is_none());
+    let control = hooks
+        .control
+        .take()
+        .or_else(|| needs_control.then(Control::stdin))
+        .map(Rc::new);
+    if a.confirm_ask
+        && let Some(lines) = control.clone()
+    {
+        c.set_confirmer(Box::new(move |r| ask_confirm(&lines, r)));
+    }
+    if a.live
+        && a.speak
+        && let Some(play) = hooks.speaker.take()
+    {
+        c.set_speaker(play);
+    }
+    if let Some(open) = hooks.opener.take() {
+        c.set_opener(open);
+    }
+    let sent = first_frame(&mut c)?;
+    let why = c.log.last().cloned();
     for line in log_lines("capture", c.log.drain(..)) {
         output(line);
     }
-    if !sent {
+    if !sent && !c.stopped() {
         // A refused first capture (Private-mode plan or guard) used to leave
         // no trace: the run exited 0 with nothing on screen (#793).
         output("first capture sent no frame".into());
+        // A model asked about an app it cannot see only guesses. On X11 the
+        // app's window may still wait for its first repaint, so that run goes on.
+        if let Some(name) = &a.private
+            && c.cfg.platform.as_deref() == Some("windows")
+        {
+            return Err(no_first_frame(name, c.app_hidden(), why.as_deref()));
+        }
     }
-    c.send_text(text)?;
     let start = Instant::now();
     let mut window_changed = hooks.window_changed.take().unwrap_or_else(|| Box::new(|| false));
-    let outcome = wait_for_task_watching(
-        &mut c,
-        Duration::from_secs(a.seconds),
-        || start.elapsed(),
-        &mut *window_changed,
-    );
+    let outcome = if c.stopped() {
+        Ok(())
+    } else if a.live {
+        let mic: OpenMic = match &a.voice {
+            Some(Voice::File(path)) => {
+                let path = path.clone();
+                Box::new(move || voice::file_source(&path))
+            }
+            _ => hooks.mic.take().ok_or("this client has no microphone backend")?,
+        };
+        live(&mut c, a, mic, control.as_deref(), &mut output, || start.elapsed())
+    } else {
+        match &a.voice {
+            Some(v) => {
+                let mut source = match v {
+                    Voice::File(path) => {
+                        output(format!("voice: sending {path} as push to talk"));
+                        voice::file_source(path)?
+                    }
+                    Voice::Mic => {
+                        let open = hooks.mic.take().ok_or("this client has no microphone backend")?;
+                        let source = open()?;
+                        output("voice: listening; speak, then press Enter to send (Esc twice cancels)".into());
+                        source
+                    }
+                };
+                talk(&mut c, &mut source, control.as_deref(), &mut output)?;
+            }
+            None if voice => {}
+            None => c.send_text(a.text.as_deref().unwrap_or_default())?,
+        }
+        if c.stopped() {
+            Ok(())
+        } else {
+            wait_for_task_watching(
+                &mut c,
+                Duration::from_secs(a.seconds),
+                || start.elapsed(),
+                &mut *window_changed,
+                &mut output,
+                a.voice.is_some() || voice,
+            )
+            .map_err(|e| {
+                if e == TASK_TIMEOUT {
+                    timed_out(a.seconds, terminal)
+                } else {
+                    e
+                }
+            })
+        }
+    };
     // Exit: let go of anything the agent still holds (the Drop does it too,
     // for error paths; this one reports what was released).
     let released = c.release_input();
@@ -378,8 +756,8 @@ pub fn run_with_output(
     for s in &c.said {
         output(format!("say: {s}"));
     }
-    if c.stopped() {
-        output("stopped: Esc pressed twice".into());
+    if let Some(line) = stopped_line(&c) {
+        output(line);
     }
     if !released.is_empty() {
         output(format!("released: {}", released.join(", ")));
@@ -393,16 +771,286 @@ pub fn run_with_output(
     for line in log_lines("log", c.log.drain(..)) {
         output(line);
     }
-    outcome
+    outcome.and_then(|()| lost_monitor(&c))
+}
+
+/// The first capture. One of a shared app is tried a few times.
+fn first_frame<T: Transport>(c: &mut Client<T>) -> Result<bool, String> {
+    let tries = match c.cfg.scope {
+        CaptureScope::Private { .. } if c.cfg.platform.as_deref() == Some("windows") => FIRST_FRAME_TRIES,
+        _ => 1,
+    };
+    for n in 1..=tries {
+        c.poll_user()?;
+        if c.stopped() {
+            return Ok(false);
+        }
+        if c.capture_once()? {
+            return Ok(true);
+        }
+        if n < tries && !c.stopped() {
+            std::thread::sleep(FIRST_FRAME_POLL);
+        }
+    }
+    Ok(false)
+}
+
+fn no_first_frame(name: &str, hidden: bool, why: Option<&str>) -> String {
+    if hidden {
+        return format!("no visible window of {name:?} to look at, so nothing was asked; open it and run this again");
+    }
+    let why = why.map_or("the capture failed", |w| w.strip_prefix("no frame: ").unwrap_or(w));
+    format!("Freefall could not take a picture of {name:?}, so nothing was asked: {why}")
+}
+
+/// The exit line for a run that Esc twice or a lost input monitor stopped.
+fn stopped_line<T: Transport>(c: &Client<T>) -> Option<String> {
+    c.stopped()
+        .then(|| format!("stopped: {}", c.stop_reason().unwrap_or("Esc pressed twice")))
+}
+
+/// A run that a lost input monitor stopped has failed. The user's own Esc
+/// twice has not.
+fn lost_monitor<T: Transport>(c: &Client<T>) -> Result<(), String> {
+    match c.stop_reason() {
+        Some(MONITOR_LOST) if c.stopped() => Err(MONITOR_LOST.into()),
+        _ => Ok(()),
+    }
+}
+
+/// The line reached the app; `say` and `wait` do not. An app that quits inside
+/// its own Exit button never answers the press, so that comes back as a failed act.
+fn reached_the_app(r: &CommandResult) -> bool {
+    let nothing = |o: &serde_json::Value| matches!(o["via"].as_str(), Some("noop" | "dry-run"));
+    match &r.error {
+        None => r.ok && !r.observed.as_ref().is_some_and(nothing),
+        Some(e) => e.starts_with("uia: act:"),
+    }
+}
+
+/// How a run ends once nothing of the shared app is left to see. "Close
+/// Notepad" did what was asked, so after a line that reached the app this is
+/// no error; it is said, and the result lines tell what was done.
+fn end_without_app<T: Transport>(c: &mut Client<T>, why: &str) -> Result<(), String> {
+    if c.results.iter().any(reached_the_app) {
+        c.said.push(why.into());
+        return Ok(());
+    }
+    Err(why.into())
+}
+
+/// One confirmation: the question on stdout, the answer from the launcher
+/// (or the terminal). Only `yes` approves; silence until the brain's
+/// countdown runs out is a no.
+fn ask_confirm(lines: &Control, r: &crate::protocol::ConfirmRequest) -> bool {
+    use std::io::Write;
+    println!(
+        "{CONFIRM_PREFIX} {} (type yes and Enter within {:.0} s to allow it; anything else denies)",
+        r.summary.replace(['\r', '\n'], " "),
+        r.countdown_s
+    );
+    let _ = std::io::stdout().flush();
+    let wait = Duration::from_secs_f64((r.countdown_s - 1.0).clamp(1.0, 300.0));
+    let approved = lines.line_within(wait).is_some_and(|l| voice::approves(&l));
+    println!("confirm: {}", if approved { "allowed" } else { "denied" });
+    approved
+}
+
+/// Stream a push to talk until the source ends, a control line comes (Enter),
+/// Esc twice, or [`voice::MAX_TALK`]; then `input.audio.end`. The brain
+/// transcribes it and starts the task.
+fn talk<T: Transport>(
+    c: &mut Client<T>,
+    source: &mut voice::AudioSource,
+    control: Option<&Control>,
+    output: &mut impl FnMut(String),
+) -> Result<(), String> {
+    let start = Instant::now();
+    let (mut samples, mut peak) = (0usize, 0f32);
+    let mut last_frame = Duration::ZERO;
+    let mut send = |c: &mut Client<T>, chunk: &voice::Chunk| -> Result<(), String> {
+        samples += chunk.samples.len();
+        peak = peak.max(voice::level(&chunk.samples));
+        c.send_audio(&chunk.samples)
+    };
+    loop {
+        let chunk = source()?;
+        send(c, &chunk)?;
+        if chunk.done {
+            break;
+        }
+        if control.is_some_and(|l| l.try_line().is_some()) {
+            send(c, &source()?)?; // what the microphone still held
+            break;
+        }
+        if start.elapsed() >= voice::MAX_TALK {
+            output(format!("voice: cut at {} s", voice::MAX_TALK.as_secs()));
+            break;
+        }
+        c.poll_user()?;
+        if c.stopped() {
+            let why = c.stop_reason().unwrap_or("Esc pressed twice").to_string();
+            output(format!("voice: cancelled ({why}); nothing was transcribed"));
+            return Ok(());
+        }
+        c.pump(Duration::from_millis(20))?;
+        if start.elapsed().saturating_sub(last_frame) >= Duration::from_secs(1) {
+            c.capture_once()?;
+            last_frame = start.elapsed();
+        }
+    }
+    c.end_audio()?;
+    let secs = samples as f64 / voice::RATE as f64;
+    output(format!("voice: sent {secs:.1} s of audio, transcribing"));
+    if samples > 0 && peak < 0.002 {
+        output("voice: the microphone sent near silence; check the input device and its volume".into());
+    }
+    Ok(())
+}
+
+/// Live: the screen and the microphone stream to the Live model, which
+/// talks back (transcripts, and its voice with `--speak`) and acts through
+/// the same commands as a task, until Enter, Esc twice, the brain ends it, or
+/// `--seconds`.
+fn live<T: Transport>(
+    c: &mut Client<T>,
+    a: &Args,
+    open: OpenMic,
+    control: Option<&Control>,
+    output: &mut impl FnMut(String),
+    mut elapsed: impl FnMut() -> Duration,
+) -> Result<(), String> {
+    c.live_start(a.live_provider.clone(), a.speak)?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let fps = loop {
+        if Instant::now() >= deadline {
+            return Err("live did not start: no live.state from the brain".into());
+        }
+        match c.pump(Duration::from_millis(200))? {
+            Some(BrainEvent::LiveState(s)) if s.on => {
+                output(format!(
+                    "live: on with {} (Enter or Esc twice stops)",
+                    s.provider.as_deref().unwrap_or("the brain's Live model")
+                ));
+                break s.fps.filter(|f| *f > 0.0).unwrap_or(1.0).min(4.0);
+            }
+            Some(BrainEvent::LiveState(s)) => {
+                return Err(format!(
+                    "live did not start: {}",
+                    s.error.as_deref().unwrap_or("the brain turned it off")
+                ));
+            }
+            _ => {}
+        }
+    };
+    let mut mic = open()?;
+    let budget = Duration::from_secs(a.seconds);
+    let every = Duration::from_secs_f64(1.0 / fps);
+    let (mut last_frame, mut mic_done_at) = (Duration::ZERO, None);
+    let mut ended_by_brain = false;
+    loop {
+        let now = elapsed();
+        if now >= budget || control.is_some_and(|l| l.try_line().is_some()) {
+            break;
+        }
+        // A file that played out: give the model a few seconds to answer.
+        if mic_done_at.is_some_and(|t: Duration| now.saturating_sub(t) >= Duration::from_secs(8)) {
+            break;
+        }
+        let chunk = mic()?;
+        c.send_audio(&chunk.samples)?;
+        if chunk.done && mic_done_at.is_none() {
+            mic_done_at = Some(now);
+        }
+        c.poll_user()?;
+        if c.stopped() {
+            let why = c.stop_reason().unwrap_or("Esc pressed twice").to_string();
+            output(format!("live: stopped ({why})"));
+            return Ok(());
+        }
+        match c.pump(Duration::from_millis(20))? {
+            Some(BrainEvent::LiveTranscript(t)) if t.is_final != Some(false) => {
+                let who = if t.role == "user" { "you" } else { "live" };
+                output(format!("{who}: {}", t.text));
+            }
+            Some(BrainEvent::LiveState(s)) if !s.on => {
+                output(format!(
+                    "live: off{}",
+                    s.error.map(|e| format!(" ({e})")).unwrap_or_default()
+                ));
+                ended_by_brain = true;
+                break;
+            }
+            Some(BrainEvent::Say(s)) => output(format!("say: {}", s.text)),
+            Some(BrainEvent::Error(e)) => output(format!("brain error {}: {}", e.code, e.message)),
+            _ => {}
+        }
+        if elapsed().saturating_sub(last_frame) >= every {
+            c.capture_once()?;
+            last_frame = elapsed();
+        }
+    }
+    if !ended_by_brain {
+        c.live_stop()?;
+        // The brain says live.state off; read it so the run ends cleanly.
+        let until = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < until {
+            if let Some(BrainEvent::LiveState(s)) = c.pump(Duration::from_millis(100))?
+                && !s.on
+            {
+                break;
+            }
+        }
+        output("live: off".into());
+    }
+    Ok(())
 }
 
 /// What a dry-run result line says: the line was only planned.
 pub const DRY_RUN_NOTE: &str =
     "dry run: nothing was typed, clicked or pressed (add --mode background --private APP to act)";
 
+/// The most planned steps one result line shows.
+const PLANNED_MAX: usize = 12;
+
+/// The steps a dry run planned for one command (`plan.rs`), for its result
+/// line. Typed text is only its length there; a single character pressed
+/// without a shortcut key held is typed text too, so it is not named either.
+fn planned_steps(observed: &serde_json::Value) -> String {
+    let steps: Vec<&str> = observed["planned"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| s.as_str())
+        .collect();
+    let mut held = Vec::new();
+    let mut shown: Vec<String> = Vec::new();
+    for step in &steps {
+        let (what, key) = step.split_once(' ').unwrap_or((step, ""));
+        let named = key.chars().count() > 1;
+        if ["key_down", "key_up"].contains(&what) && !named && held.is_empty() {
+            shown.push(format!("{what} (a character)"));
+        } else {
+            shown.push(step.to_string());
+        }
+        match what {
+            "key_down" if named && !key.contains("shift") => held.push(key),
+            "key_up" => held.retain(|k| *k != key),
+            _ => {}
+        }
+    }
+    let more = shown.len().saturating_sub(PLANNED_MAX);
+    shown.truncate(PLANNED_MAX);
+    let mut line = shown.join(", ");
+    if more > 0 {
+        line.push_str(&format!(" and {more} more"));
+    }
+    line
+}
+
 /// One command's line for the terminal: its id, ok, and the error, or for a
-/// line dry-run only planned, that nothing reached the app. A bare `ok=true`
-/// read as typed when nothing was (public #3003, #2809).
+/// line dry-run only planned, the steps and that nothing reached the app. A
+/// bare `ok=true` read as typed when nothing was (public #3003, #2809).
 fn result_line(r: &crate::protocol::CommandResult) -> String {
     let observed = |key: &str| r.observed.as_ref().and_then(|o| o.get(key));
     let planned_only = r.ok && observed("via").and_then(|v| v.as_str()) == Some("dry-run");
@@ -411,12 +1059,16 @@ fn result_line(r: &crate::protocol::CommandResult) -> String {
         let why = observed("unverified").and_then(|v| v.as_str()).unwrap_or("unknown");
         return format!("{} ok=true {UNVERIFIED_NOTE} ({why})", r.cmd_id);
     }
-    let note = if planned_only {
-        DRY_RUN_NOTE
-    } else {
-        r.error.as_deref().unwrap_or_default()
-    };
-    format!("{} ok={} {}", r.cmd_id, r.ok, note)
+    if planned_only {
+        let steps = r.observed.as_ref().map(planned_steps).unwrap_or_default();
+        let planned = if steps.is_empty() {
+            steps
+        } else {
+            format!("planned: {steps}. ")
+        };
+        return format!("{} ok=true {planned}{DRY_RUN_NOTE}", r.cmd_id);
+    }
+    format!("{} ok={} {}", r.cmd_id, r.ok, r.error.as_deref().unwrap_or_default())
 }
 
 /// What a result line says when the typed text could not be read back.
@@ -480,32 +1132,44 @@ pub fn log_lines(prefix: &str, log: impl IntoIterator<Item = String>) -> Vec<Str
         .collect()
 }
 
-/// The task this run's request became: the first task the brain announces
-/// after the request that the user started. A task the model added while it
-/// planned (`task add ...`) is never it, so its done does not end the run.
-/// A brain that sends no origin: the first task announced, as before.
+/// The tasks this run's request became: the ones the user started, whatever
+/// the brain announces. A task the model added while it planned
+/// (`task add ...`) is never one, so its done does not end the run.
+/// A brain that sends no origin: only the first task announced, as before.
 #[derive(Default)]
-struct OwnTask(Option<serde_json::Value>);
+struct OwnTasks(Vec<serde_json::Value>);
 
-impl OwnTask {
-    /// Whether `t` is the request's own task (and remember it if it is the first).
+impl OwnTasks {
+    /// Whether `t` is one of the request's own tasks (and remember it if new).
     fn is_own(&mut self, t: &crate::protocol::TaskUpdated) -> bool {
-        match &self.0 {
-            Some(id) => *id == t.task_id,
-            None if t.origin.as_deref() == Some("model") => false,
-            None => {
-                self.0 = Some(t.task_id.clone());
-                true
-            }
+        if self.0.contains(&t.task_id) {
+            return true;
         }
+        let own = match t.origin.as_deref() {
+            Some("model") => false,
+            Some(_) => true,
+            None => self.0.is_empty(),
+        };
+        if own {
+            self.0.push(t.task_id.clone());
+        }
+        own
     }
 }
 
-/// Answer the brain until the request's own task ends. `Ok` when it is done
+/// Answer the brain until the request's own tasks end. `Ok` when they are done
 /// or the user pressed Esc twice (their own stop, reported as a line); an
-/// error when the brain stopped it or `budget` ran out. Another task's done
+/// error when the brain stopped one or `budget` ran out. Another task's done
 /// or stop never ends the run. Polls take the remaining budget, so a huge
 /// `--seconds` never overflows an `Instant`.
+///
+/// A request can be a task list (the brain's tasks/queue.py): the run ends
+/// when no task of the user's is left, each one gets the whole `budget`, and
+/// one that was stopped makes the run an error, with the brain's own reason
+/// when it gave one.
+///
+/// Once the shared app has closed there are no more pictures, but the brain
+/// still gets to say what it found out and to end the task itself.
 ///
 /// Captures as soon as `window_changed` says a window of the target was
 /// mapped or unmapped ([`RunHooks::window_changed`]).
@@ -514,6 +1178,8 @@ fn wait_for_task_watching<T: Transport>(
     budget: Duration,
     mut elapsed: impl FnMut() -> Duration,
     window_changed: &mut dyn FnMut() -> bool,
+    output: &mut impl FnMut(String),
+    spoken: bool,
 ) -> Result<(), String> {
     // Allow one repaint at the 4 fps cadence of the Swift and Python clients.
     const REPAINT: Duration = Duration::from_millis(250);
@@ -521,16 +1187,29 @@ fn wait_for_task_watching<T: Transport>(
     let mut response: Option<Duration> = None;
     let mut regular = PERIOD;
     let mut last_frame = Duration::ZERO;
-    let mut own = OwnTask::default();
+    let mut title = String::new();
+    let mut label = String::new();
+    let mut open = Vec::new(); // the user's tasks that have not ended
+    let mut any_stopped = false;
+    let mut failure: Option<String> = None; // the brain's last error about a task
+    let mut why_stopped: Option<String> = None; // that of the first task stopped
+    // The app is gone, and when the brain last sent something since then.
+    let mut gone: Option<Duration> = None;
+    let mut since = Duration::ZERO; // when the task running now could start
+    let mut own = OwnTasks::default();
     loop {
         let now = elapsed();
-        let remaining = budget.saturating_sub(now);
+        let remaining = budget.saturating_sub(now.saturating_sub(since));
         if remaining.is_zero() {
             break;
         }
         c.poll_user()?;
         if c.stopped() {
             return Ok(());
+        }
+        if let Some(why) = c.audio_error.take() {
+            // Nothing was heard, or the brain was busy: the voice session ends here.
+            return Err(why);
         }
         // Coalesce a burst after its latest action. Let the regular check wait
         // at most one repaint, and never capture two frames back to back.
@@ -545,22 +1224,73 @@ fn wait_for_task_watching<T: Transport>(
         if c.stopped() {
             return Ok(()); // Esc twice while a batch ran
         }
+        let heard = event.is_some();
+        if matches!(&event, Some(BrainEvent::TaskUpdated(t)) if t.state == "active") {
+            failure = None;
+        }
         match event {
-            Some(BrainEvent::TaskUpdated(t)) if own.is_own(&t) => match t.state.as_str() {
-                "done" => return Ok(()),
-                "stopped" => return Err("task stopped".into()),
-                _ => {}
-            },
+            Some(BrainEvent::Label(l)) if l.label != label => {
+                label = l.label.clone();
+                output(format!("state: {label}"));
+                // A spoken "stop" (in any language) stops like Esc twice and
+                // starts nothing: the brain goes back to Paused before any task.
+                if spoken && title.is_empty() && label == "Paused" {
+                    output("voice: heard \"stop\"; nothing started".into());
+                    return Ok(());
+                }
+            }
+            Some(BrainEvent::TaskUpdated(t)) if own.is_own(&t) => {
+                // What the brain understood (a spoken task's transcript, for one).
+                if !t.title.is_empty() && t.title != title && t.state != "queued" {
+                    title = t.title.clone();
+                    output(format!("task: {title}"));
+                }
+                open.retain(|id| *id != t.task_id);
+                if matches!(t.state.as_str(), "done" | "stopped") {
+                    if t.state == "stopped" {
+                        any_stopped = true;
+                        why_stopped = why_stopped.or(failure.take());
+                    }
+                    if !open.is_empty() {
+                        since = elapsed();
+                    } else if any_stopped {
+                        if c.app_closed() {
+                            return end_without_app(c, APP_CLOSED);
+                        }
+                        if let Some(why) = why_stopped {
+                            return Err(why);
+                        }
+                        if c.app_hidden() {
+                            return end_without_app(c, APP_HIDDEN);
+                        }
+                        return Err("task stopped".into());
+                    } else {
+                        return Ok(());
+                    }
+                } else {
+                    open.push(t.task_id);
+                }
+            }
             // The brain refused the request before any task existed: no task
             // will ever end, so stop now with its words instead of waiting
             // out --seconds and saying "timed out".
             Some(BrainEvent::Error(e)) if REFUSED_REQUEST.contains(&e.code.as_str()) => return Err(e.message),
+            Some(BrainEvent::Error(e)) if TASK_FAILURE.contains(&e.code.as_str()) && !e.message.trim().is_empty() => {
+                failure = Some(without_typed_text(&e.message));
+            }
             _ => {}
         }
         // A read can cross both the refresh interval and the task timeout.
         let now = elapsed();
-        if now >= budget {
+        if now.saturating_sub(since) >= budget {
             break;
+        }
+        if let Some(last) = &mut gone {
+            if heard {
+                *last = now;
+            } else if now.saturating_sub(*last) >= LAST_WORD {
+                break;
+            }
         }
         let actions = c.take_background_actions();
         if actions != 0 {
@@ -583,7 +1313,17 @@ fn wait_for_task_watching<T: Transport>(
             if c.stopped() {
                 return Ok(());
             }
-            c.capture_once()?;
+            if gone.is_none() {
+                let captured = c.capture_once();
+                if c.stopped() {
+                    return Ok(());
+                }
+                if c.app_closed() {
+                    gone = Some(now);
+                } else {
+                    captured?;
+                }
+            }
             // A regular capture may have preceded the last action's repaint.
             response = response.filter(|at| *at > now);
             last_frame = elapsed();
@@ -591,6 +1331,9 @@ fn wait_for_task_watching<T: Transport>(
                 regular = last_frame.saturating_add(PERIOD);
             }
         }
+    }
+    if gone.is_some() {
+        return end_without_app(c, APP_CLOSED);
     }
     Err(TASK_TIMEOUT.into())
 }
@@ -601,8 +1344,10 @@ fn wait_for_task<T: Transport>(
     c: &mut Client<T>,
     budget: Duration,
     elapsed: impl FnMut() -> Duration,
+    output: &mut impl FnMut(String),
+    spoken: bool,
 ) -> Result<(), String> {
-    wait_for_task_watching(c, budget, elapsed, &mut || false)
+    wait_for_task_watching(c, budget, elapsed, &mut || false, output, spoken)
 }
 
 #[cfg(test)]
@@ -734,6 +1479,83 @@ mod tests {
     }
 
     #[test]
+    fn voice_live_and_confirm_flags() {
+        let v = parse_args(&s(&["--voice"])).unwrap();
+        assert_eq!(v.voice, Some(Voice::Mic));
+        let f = parse_args(&s(&["--voice-file", "a.wav", "--confirm", "ask"])).unwrap();
+        assert!(f.voice == Some(Voice::File("a.wav".into())) && f.confirm_ask);
+        assert!(
+            parse_args(&s(&["--text", "hi", "--voice"])).is_err(),
+            "one task at a time"
+        );
+        assert!(parse_args(&s(&["--text", "hi", "--live"])).is_err());
+        let l = parse_args(&s(&[
+            "--live",
+            "--live-provider",
+            "fake",
+            "--speak",
+            "--voice-file",
+            "a.wav",
+        ]))
+        .unwrap();
+        assert!(
+            l.live && l.speak && l.live_provider.as_deref() == Some("fake"),
+            "a file stands in for the mic"
+        );
+        assert!(parse_args(&s(&["--speak"])).is_err(), "--speak goes with --live");
+        assert!(parse_args(&s(&["--confirm", "maybe"])).is_err());
+        assert!(
+            !parse_args(&s(&[])).unwrap().confirm_ask,
+            "a client without UI denies by default"
+        );
+    }
+
+    #[test]
+    fn a_confirmer_answers_for_the_user_and_a_stop_denies() {
+        use crate::protocol::{encode, ev};
+        use crate::transport::{Incoming, mem_pair};
+        use serde_json::{Value, json};
+
+        for answer in [true, false] {
+            let (transport, mut brain) = mem_pair();
+            let brain_side = std::thread::spawn(move || {
+                let _create = brain.recv(Duration::from_secs(5)).unwrap();
+                let created = json!({"session": "s_1", "brain": "test"});
+                brain
+                    .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created))
+                    .unwrap();
+                let confirm = json!({"confirm_id": "k_1", "summary": "send it", "countdown_s": 5.0});
+                brain
+                    .send_text(encode(ev::CONFIRM_REQUEST, Some("s_1"), 0.0, 2, &confirm))
+                    .unwrap();
+                loop {
+                    match brain.recv(Duration::from_secs(5)) {
+                        Ok(Some(Incoming::Text(t))) => {
+                            let v: Value = serde_json::from_str(&t).unwrap();
+                            if v["type"] == ev::CONFIRM_REPLY {
+                                return v["data"].clone();
+                            }
+                        }
+                        other => panic!("no confirm.reply: {other:?}"),
+                    }
+                }
+            });
+            let mut c = Client::new(ClientConfig::new("test"), transport, fakes::backends(None).0);
+            let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let log = asked.clone();
+            c.set_confirmer(Box::new(move |r| {
+                log.borrow_mut().push(r.summary.clone());
+                answer
+            }));
+            c.start(Duration::from_secs(5)).unwrap();
+            while let Ok(Some(_)) = c.pump(Duration::from_millis(50)) {}
+            let reply = brain_side.join().unwrap();
+            assert_eq!(reply, json!({"confirm_id": "k_1", "approved": answer}));
+            assert_eq!(*asked.borrow(), ["send it"]);
+        }
+    }
+
+    #[test]
     fn a_brain_that_serves_another_freefall_is_named_plainly() {
         use crate::session::ANOTHER_FREEFALL;
         assert_eq!(exit_code(Err(ANOTHER_FREEFALL.into())), ANOTHER_FREEFALL_EXIT);
@@ -832,6 +1654,53 @@ mod tests {
     }
 
     #[test]
+    fn a_display_is_chosen_by_its_number() {
+        assert_eq!(parse_args(&s(&[])).unwrap().display, None);
+        assert_eq!(parse_args(&s(&["--display", "2"])).unwrap().display, Some(2));
+        for bad in [
+            &["--display", "0"][..],
+            &["--display", "two"],
+            &["--display", "-1"],
+            &["--display"],
+        ] {
+            assert!(parse_args(&s(bad)).is_err(), "{bad:?}");
+        }
+        assert!(
+            parse_args(&s(&["--display", "1", "--display", "2"]))
+                .unwrap_err()
+                .contains("more than once")
+        );
+        assert!(parse_args(&s(&["--display", "2", "--private", "notepad"])).is_err());
+    }
+
+    #[test]
+    fn a_display_that_is_not_there_ends_the_run_before_anything_is_shared() {
+        // The fake desktop has display 1 only; nothing listens at the brain's
+        // address, so an error about that would mean the check came too late.
+        let a = parse_args(&s(&["--brain", "ws://127.0.0.1:1", "--text", "hi", "--display", "3"])).unwrap();
+        let e = run_with_output("test", &a, fakes::backends(None).0, RunHooks::fake(), |_| {}).unwrap_err();
+        assert!(
+            e.starts_with("display 3 is not connected") && e.contains("Choose one of: 1 ("),
+            "{e}"
+        );
+        // The one that is there is shared, by its number.
+        let (url, brain) = stub_brain(anthropic_brain());
+        let a = parse_args(&s(&[
+            "--brain",
+            &url,
+            "--text",
+            "hi",
+            "--display",
+            "1",
+            "--seconds",
+            "1",
+        ]))
+        .unwrap();
+        let _ = run_with_output("test", &a, fakes::backends(None).0, RunHooks::fake(), |_| {});
+        assert_eq!(brain.join().unwrap().frames, 1);
+    }
+
+    #[test]
     fn a_bare_launch_connects_and_sends_no_frame() {
         // The Linux menu entry runs `freefall` with no arguments: it used to
         // send one full-screen frame before looking at --text.
@@ -892,6 +1761,38 @@ mod tests {
         assert_eq!(err, "no screen sent: you did not accept");
         assert_eq!(brain.join().unwrap().frames, 0);
         assert!(asked.borrow()[0].contains("OpenAI is new"), "{:?}", asked.borrow());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_yes_for_one_own_server_is_not_a_yes_for_the_next() {
+        let path = consent_file("own-server");
+        let run = |address: &str, screen_local: bool, answers: &[Option<&str>]| {
+            let (url, brain) = stub_brain(serde_json::json!({
+                "session": "s_1", "brain": "freefall/0.2", "provider": "openai-compatible:qwen3-vl",
+                "decider": "local", "stt": "off", "voice_local": false, "screen_local": screen_local
+            }));
+            let a = parse_args(&s(&["--brain", &url, "--text", "hi", "--seconds", "5"])).unwrap();
+            let (mut hooks, asked) = real_hooks(&path, answers);
+            hooks.base_url = Some(("openai-compatible", address.into()));
+            let done = run_with_output("test", &a, fakes::backends(None).0, hooks, |_| {});
+            brain.join().unwrap();
+            let asked = asked.borrow().clone();
+            (done.is_ok(), asked)
+        };
+        let (ran, asked) = run("https://a.example/v1", false, &[Some("\n")]);
+        assert!(ran && asked[0].contains("server at a.example"), "{asked:?}");
+        assert_eq!(
+            run("https://a.example/v1", false, &[]),
+            (true, vec![]),
+            "accepted before"
+        );
+        let (ran, asked) = run("https://b.example/v1", false, &[Some("n\n")]);
+        assert!(!ran && asked[0].contains("at b.example is new"), "{asked:?}");
+        // Nobody receives anything: nothing to ask.
+        assert_eq!(run("http://localhost:8000/v1", true, &[]), (true, vec![]));
+        // The brain says otherwise: it may read another address.
+        assert_eq!(run("http://localhost:8000/v1", false, &[Some("n\n")]).1.len(), 1);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
@@ -1206,7 +2107,7 @@ mod tests {
         };
         assert_eq!(
             result_line(&result(true, Some("dry-run"), None)),
-            format!("c_1 ok=true {DRY_RUN_NOTE}")
+            format!("c_1 ok=true planned: unicode 11 chars. {DRY_RUN_NOTE}")
         );
         assert!(DRY_RUN_NOTE.starts_with("dry run: nothing was typed"));
         // Posted input, a no-op line and a refusal keep their lines.
@@ -1216,6 +2117,104 @@ mod tests {
             result_line(&result(false, None, Some("no_frame_mapping"))),
             "c_1 ok=false no_frame_mapping"
         );
+    }
+
+    #[test]
+    fn a_dry_run_shows_its_steps_but_never_what_would_be_typed() {
+        let steps = |planned: &[&str]| planned_steps(&serde_json::json!({ "planned": planned }));
+        assert_eq!(
+            steps(&["mouse_move 10.0 20.0", "mouse_down left", "mouse_up left"]),
+            "mouse_move 10.0 20.0, mouse_down left, mouse_up left"
+        );
+        // A shortcut is named; a letter pressed alone, or with shift, is text.
+        let copy = ["key_down control", "key_down c", "key_up c", "key_up control"];
+        assert_eq!(steps(&copy), copy.join(", "));
+        for typed in [
+            &["key_down s", "key_up s"][..],
+            &["key_down shift", "key_down s", "key_up s", "key_up shift"],
+            &["key_down enter", "key_up enter", "key_down s"],
+        ] {
+            let line = steps(typed);
+            assert!(!line.contains("key_down s,") && !line.ends_with(" s"), "{line}");
+            assert!(line.contains("key_down (a character)"), "{line}");
+        }
+        assert_eq!(steps(&[]), "");
+        let long = steps(&["sleep 1"; 15]);
+        assert!(long.ends_with("sleep 1 and 3 more"), "{long}");
+    }
+
+    #[test]
+    fn a_forgotten_value_is_refused_before_anything_runs() {
+        let parse = |args: &[&str]| parse_args(&s(args));
+        for (args, flag) in [
+            (&["--text", "--fake"][..], "--text"),
+            (&["--private", "--max-width", "960"], "--private"),
+            (&["--private", "  "], "--private"),
+            (&["--brain", ""], "--brain"),
+            (&["--voice-file", "--yes"], "--voice-file"),
+            (&["--mode", "--text", "hi"], "--mode"),
+        ] {
+            assert_eq!(parse(args).unwrap_err(), format!("{flag} needs a value"), "{args:?}");
+        }
+        assert_eq!(parse(&["--text", " "]).unwrap_err(), "--text needs a non-empty request");
+        // Only this client's own flags: a request may start with dashes.
+        for text in ["--example", "explain --fake"] {
+            assert_eq!(parse(&["--text", text]).unwrap().text.as_deref(), Some(text));
+        }
+        let name = |n: usize| "n".repeat(n);
+        assert!(parse(&["--private", &name(256)]).is_ok());
+        assert!(
+            parse(&["--private", &name(257)])
+                .unwrap_err()
+                .contains("at most 256 characters")
+        );
+    }
+
+    #[test]
+    fn the_brains_model_flags_are_explained_without_repeating_their_value() {
+        for args in [
+            &["--provider", "sk-not-a-model"][..],
+            &["--provider=sk-not-a-model"],
+            &["--model", "sk-not-a-model"],
+            &["--model=sk-not-a-model"],
+        ] {
+            let err = parse_args(&s(args)).unwrap_err();
+            assert!(
+                err.contains("--provider PROVIDER:MODEL") && err.contains("--brain URL"),
+                "{err}"
+            );
+            assert!(!err.contains("sk-not-a-model"), "{err}");
+        }
+        assert!(parse_args(&s(&["--models"])).unwrap_err().contains("unknown argument"));
+    }
+
+    #[test]
+    fn the_version_is_the_whole_one() {
+        assert_eq!(parse_args(&s(&["--version"])).unwrap_err(), VERSION_FLAG);
+        assert_eq!(
+            version_line("freefall-linux/0.4"),
+            format!("freefall-linux {}", env!("CARGO_PKG_VERSION"))
+        );
+        assert!(USAGE.contains(VERSION_FLAG));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_argument_that_is_no_text_is_an_error_not_a_panic() {
+        use std::os::unix::ffi::OsStringExt;
+        let bad = std::ffi::OsString::from_vec(vec![b'a', 0xff]);
+        let err = unicode_args(["--text".into(), bad].into_iter()).unwrap_err();
+        assert_eq!(err, "error: command-line arguments must be valid Unicode");
+        assert_eq!(unicode_args(["--fake".into()].into_iter()), Ok(s(&["--fake"])));
+    }
+
+    #[test]
+    fn a_run_out_of_time_names_the_limit() {
+        let line = timed_out(30, true);
+        assert!(line.starts_with(TASK_TIMEOUT), "{line}");
+        assert!(line.contains("30 s") && line.contains("--seconds"), "{line}");
+        let app = timed_out(180, false);
+        assert!(app.contains("180 s") && !app.contains("--seconds"), "{app}");
     }
 
     #[test]
@@ -1286,9 +2285,68 @@ mod tests {
             // loop waits out the whole budget and says "timed out".
             let budget = Duration::from_secs(30);
             let mut clock = [0, 0, 0, 0].into_iter().map(Duration::from_secs);
-            let outcome = wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget));
+            let outcome = wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget), &mut |_| {}, false);
             assert_eq!(outcome, Err(message.to_string()), "{client} {code}");
         }
+    }
+
+    #[test]
+    fn a_task_list_runs_to_its_last_task() {
+        use crate::protocol::{encode, ev};
+        use crate::transport::mem_pair;
+        use serde_json::json;
+
+        // (task id, state, origin) in the order the brain publishes them.
+        type Update = (u64, &'static str, &'static str);
+        let run = |updates: &[Update], times: &[u64]| {
+            let (transport, mut brain) = mem_pair();
+            let (backends, _) = fakes::backends(None);
+            let mut c = Client::new(ClientConfig::new("test"), transport, backends);
+            let created = json!({"session": "s_1", "brain": "test"});
+            brain
+                .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created))
+                .unwrap();
+            c.start(Duration::from_secs(1)).unwrap();
+            for (i, (id, state, origin)) in updates.iter().enumerate() {
+                let task = json!({"task_id": id, "state": state, "title": format!("t{id}"), "origin": origin});
+                brain
+                    .send_text(encode(ev::TASK_UPDATED, Some("s_1"), 1.0, i as u64 + 2, &task))
+                    .unwrap();
+            }
+            let budget = Duration::from_secs(10);
+            let mut clock = times.iter().copied().map(Duration::from_secs);
+            let mut lines = Vec::new();
+            let end = wait_for_task(
+                &mut c,
+                budget,
+                || clock.next().unwrap_or(Duration::from_secs(99)),
+                &mut |l| lines.push(l),
+                false,
+            );
+            (end, lines)
+        };
+        let listed = [(1, "active", "user"), (2, "queued", "user"), (1, "done", "user")];
+        let with = |more: &[Update]| [&listed[..], more].concat();
+        let still = [0; 40];
+
+        let (end, lines) = run(&with(&[(2, "active", "user"), (2, "done", "user")]), &still);
+        assert_eq!((end, lines), (Ok(()), vec!["task: t1".into(), "task: t2".into()]));
+        // The first one done is not the end of the run.
+        assert_eq!(run(&listed, &still).0, Err(TASK_TIMEOUT.into()));
+        // One that failed or never started: the run did not do what was asked.
+        assert_eq!(
+            run(&with(&[(2, "stopped", "user")]), &still).0,
+            Err("task stopped".into())
+        );
+        // A task the model added stays queued for good: not waited for.
+        let added = [(1, "active", "user"), (2, "queued", "model"), (1, "done", "user")];
+        assert_eq!(run(&added, &still).0, Ok(()));
+        // The second task has its own ten seconds: 8 + 8 is not a timeout.
+        let slow = [0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 8, 8, 8, 8, 16, 16, 16, 16, 16, 16];
+        assert_eq!(
+            run(&with(&[(2, "active", "user"), (2, "done", "user")]), &slow).0,
+            Ok(())
+        );
     }
 
     #[test]
@@ -1325,7 +2383,7 @@ mod tests {
             brain.send_text(encode(ev::ERROR, Some("s_1"), 1.0, 2, &error)).unwrap();
             let budget = Duration::from_secs(30);
             let mut clock = [0, 0, 0, 0].into_iter().map(Duration::from_secs);
-            let outcome = wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget));
+            let outcome = wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget), &mut |_| {}, false);
             assert_eq!(outcome, expected, "{code}");
         }
     }
@@ -1361,7 +2419,7 @@ mod tests {
             // The first read reaches the one-second refresh boundary.
             let budget = Duration::from_secs(seconds);
             let mut clock = [0, 1, 1, 1].into_iter().map(Duration::from_secs);
-            let outcome = wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget));
+            let outcome = wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget), &mut |_| {}, false);
             assert_eq!(outcome, expected);
             assert_eq!(*h.grabs.borrow(), frames);
             assert_eq!(h.ax_reads.borrow().len(), frames as usize);
@@ -1403,7 +2461,7 @@ mod tests {
             // then the budget runs out.
             let budget = Duration::from_secs(30);
             let mut clock = std::iter::repeat_n(Duration::ZERO, 2 * events.len() + 4);
-            wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget))
+            wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget), &mut |_| {}, false)
         };
         let user = |id: u64, state: &str| json!({"task_id": id, "state": state, "title": "t", "origin": "user"});
         let model = |id: u64, state: &str| json!({"task_id": id, "state": state, "title": "m", "origin": "model"});
@@ -1534,7 +2592,7 @@ mod tests {
         let mut c = Client::new(cfg, t, backends);
         c.start(Duration::from_secs(1)).unwrap();
         c.capture_once().unwrap();
-        wait_for_task(&mut c, Duration::from_secs(2), || now.get()).unwrap();
+        wait_for_task(&mut c, Duration::from_secs(2), || now.get(), &mut |_| {}, false).unwrap();
         drop(c);
         frames
     }
@@ -1629,9 +2687,9 @@ mod tests {
         };
         let budget = Duration::from_millis(1600);
         let outcome = if watch {
-            wait_for_task_watching(&mut c, budget, || now.get(), &mut window_changed)
+            wait_for_task_watching(&mut c, budget, || now.get(), &mut window_changed, &mut |_| {}, false)
         } else {
-            wait_for_task(&mut c, budget, || now.get())
+            wait_for_task(&mut c, budget, || now.get(), &mut |_| {}, false)
         };
         assert_eq!(outcome, Err(TASK_TIMEOUT.into()));
         drop(c);
@@ -1778,6 +2836,211 @@ mod tests {
         );
     }
 
+    /// A Background run on an app: the brain sends `cmds`, they run, `after`
+    /// happens to the app, and then the brain sends `later` (kind, data).
+    fn end_of_task(
+        cmds: &[&str],
+        later: &[(&str, serde_json::Value)],
+        after: fn(&fakes::FakeHandles),
+    ) -> (Result<(), String>, Vec<String>) {
+        use crate::protocol::{encode, ev};
+        use crate::transport::mem_pair;
+        use serde_json::json;
+
+        let (transport, mut brain) = mem_pair();
+        let (backends, h) = fakes::backends(Some(FAKE_TARGET));
+        let mut cfg = ClientConfig::new("test");
+        cfg.mode = Mode::Background;
+        cfg.scope = CaptureScope::Private {
+            display: 1,
+            binding: FAKE_TARGET,
+            name: "Fixture".into(),
+        };
+        let mut c = Client::new(cfg, transport, backends);
+        let mut id = 0;
+        let mut send = |kind: &str, data: &serde_json::Value| {
+            id += 1;
+            brain.send_text(encode(kind, Some("s_1"), 1.0, id, data)).unwrap();
+        };
+        send(ev::SESSION_CREATED, &json!({"session": "s_1", "brain": "test"}));
+        c.start(Duration::from_secs(1)).unwrap();
+        c.capture_once().unwrap();
+        for (i, line) in cmds.iter().enumerate() {
+            let cmd = json!({"cmd_id": format!("c_{i}"), "line": line, "mode": "background", "frame_seq": 1});
+            send(ev::COMMANDS, &json!({"cmds": [cmd]}));
+            while c.results.len() <= i {
+                c.pump(Duration::from_secs(2)).unwrap();
+            }
+        }
+        assert!(c.results.iter().all(|r| r.ok), "{:?}", c.results);
+        after(&h);
+        c.capture_once().unwrap();
+        for (kind, data) in later {
+            send(kind, data);
+        }
+        // Five seconds pass between two looks at the clock.
+        let mut now = Duration::ZERO;
+        let budget = Duration::from_secs(200);
+        let outcome = wait_for_task(
+            &mut c,
+            budget,
+            || {
+                now += Duration::from_secs(5);
+                now
+            },
+            &mut |_| {},
+            false,
+        );
+        (outcome, c.said.clone())
+    }
+
+    fn task(state: &str) -> (&'static str, serde_json::Value) {
+        let data = serde_json::json!({"task_id": 1, "state": state, "title": "test"});
+        (crate::protocol::ev::TASK_UPDATED, data)
+    }
+
+    fn brain_error(code: &str, message: &str) -> (&'static str, serde_json::Value) {
+        let data = serde_json::json!({"code": code, "message": message});
+        (crate::protocol::ev::ERROR, data)
+    }
+
+    #[test]
+    fn a_run_whose_app_closed_says_so_and_keeps_the_brains_last_words() {
+        let closed: fn(&fakes::FakeHandles) = |h| {
+            h.alive.borrow_mut().clear();
+            h.windows.borrow_mut().clear();
+        };
+        let say = |text: &str| ("say", serde_json::json!({"text": text}));
+        for end in [None, Some("stopped")] {
+            let later: Vec<_> = [task("active"), say("The total is 42.")]
+                .into_iter()
+                .chain(end.map(task))
+                .collect();
+            // A line reached it: "close the app" did what was asked.
+            assert_eq!(
+                end_of_task(&["click 200 200"], &later, closed),
+                (Ok(()), vec!["The total is 42.".to_string(), APP_CLOSED.to_string()]),
+                "{end:?}"
+            );
+            // Nothing was done yet: somebody else closed it.
+            assert_eq!(
+                end_of_task(&["wait 1"], &later, closed).0,
+                Err(APP_CLOSED.to_string()),
+                "{end:?}"
+            );
+        }
+        // The brain says the task is done: it is.
+        assert_eq!(
+            end_of_task(&[], &[task("active"), task("done")], closed),
+            (Ok(()), vec![])
+        );
+        // Its error about pictures that stopped is not the reason; the closed app is.
+        let stuck = [brain_error("stuck", "nothing changed"), task("stopped")];
+        assert_eq!(end_of_task(&[], &stuck, closed).0, Err(APP_CLOSED.to_string()));
+    }
+
+    #[test]
+    fn a_window_out_of_sight_is_named_when_the_task_stops() {
+        let hidden: fn(&fakes::FakeHandles) = |h| h.windows.borrow_mut().clear();
+        assert_eq!(end_of_task(&[], &[task("stopped")], hidden).0, Err(APP_HIDDEN.into()));
+        // It may come back, so only the brain ends the task.
+        assert_eq!(end_of_task(&[], &[task("active")], hidden).0, Err(TASK_TIMEOUT.into()));
+        // The brain's own reason comes first.
+        let refused = [brain_error("error", "no credit"), task("stopped")];
+        assert_eq!(end_of_task(&[], &refused, hidden).0, Err("no credit".into()));
+    }
+
+    #[test]
+    fn a_stopped_task_gives_the_brains_own_error() {
+        let ends = |later: &[(&str, serde_json::Value)]| end_of_task(&[], later, |_| {}).0;
+        let why = "Model call failed: no OpenRouter API key";
+        assert_eq!(ends(&[brain_error("error", why), task("stopped")]), Err(why.into()));
+        let stopped = || Err("task stopped".to_string());
+        assert_eq!(ends(&[task("stopped")]), stopped());
+        // An error of the session, or of an earlier turn, is not the reason.
+        assert_eq!(ends(&[brain_error("insert", "x"), task("stopped")]), stopped());
+        assert_eq!(
+            ends(&[brain_error("error", "old"), task("active"), task("stopped")]),
+            stopped()
+        );
+        // What was typed is not printed.
+        let typed = ends(&[brain_error("instant", "refused: type \"hunter2\""), task("stopped")]);
+        assert!(!typed.unwrap_err().contains("hunter2"));
+    }
+
+    #[test]
+    fn only_a_line_that_reached_the_app_counts() {
+        let result = |ok, via: &str, error: Option<&str>| CommandResult {
+            cmd_id: "c_1".into(),
+            ok,
+            at: 1.0,
+            error: error.map(String::from),
+            observed: ok.then(|| serde_json::json!({ "via": via })),
+        };
+        assert!(reached_the_app(&result(true, "pid-events", None)));
+        assert!(!reached_the_app(&result(true, "noop", None)));
+        assert!(!reached_the_app(&result(true, "dry-run", None)));
+        assert!(reached_the_app(&result(
+            false,
+            "",
+            Some("uia: act: Catastrophic failure")
+        )));
+        assert!(!reached_the_app(&result(false, "", Some("stale_target"))));
+    }
+
+    #[test]
+    fn a_windows_run_without_a_first_picture_sends_no_request() {
+        use crate::protocol::{encode, ev};
+        use serde_json::json;
+
+        // (client, the grab fails, the window is there) -> what the run says.
+        let run = |client: &str, grab_fail: Option<&str>, window: bool| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("ws://{}/v1/session", listener.local_addr().unwrap());
+            let brain = std::thread::spawn(move || {
+                let mut ws = tungstenite::accept(listener.accept().unwrap().0).unwrap();
+                ws.read().unwrap();
+                let created = json!({"session": "s_1", "brain": "test"});
+                let text = encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created);
+                ws.send(tungstenite::Message::text(text)).unwrap();
+                let mut asked = false;
+                while let Ok(m) = ws.read() {
+                    asked |= m.is_text() && m.to_text().unwrap().contains(ev::INPUT_TEXT_APPEND);
+                }
+                asked
+            });
+            let args = [
+                "--fake",
+                "--brain",
+                &url,
+                "--private",
+                "Fix",
+                "--text",
+                "hi",
+                "--seconds",
+                "1",
+            ];
+            let args = parse_args(&s(&args)).unwrap();
+            let (backends, h) = fakes::backends(Some(FAKE_TARGET));
+            *h.grab_fail.borrow_mut() = grab_fail.map(String::from);
+            if !window {
+                h.windows.borrow_mut().clear();
+            }
+            let result = run_with_output(client, &args, backends, RunHooks::fake(), |_| {});
+            (result.unwrap_err(), brain.join().unwrap())
+        };
+        let (why, asked) = run("freefall-windows/0.2", Some("capture: device reset"), true);
+        assert_eq!(
+            why,
+            "Freefall could not take a picture of \"Fix\", so nothing was asked: capture: device reset"
+        );
+        assert!(!asked);
+        assert!(!run("freefall-windows/0.2", None, false).1);
+        assert!(no_first_frame("Fix", true, None).starts_with("no visible window of \"Fix\""));
+        // On X11 the first repaint can still come.
+        assert!(run("freefall-linux/0.2", None, false).1);
+    }
+
     #[test]
     fn dry_run_is_the_default_and_drive_is_refused() {
         let a = parse_args(&s(&["--fake", "--text", "hi"])).unwrap();
@@ -1786,7 +3049,17 @@ mod tests {
             (Mode::DryRun, true, DEFAULT_BRAIN_URL)
         );
         assert!(parse_args(&s(&["--text", "  "])).is_err());
-        assert!(parse_args(&s(&["--mode", "drive"])).is_err());
+        assert!(
+            parse_args(&s(&["--mode", "drive"]))
+                .unwrap_err()
+                .contains("--drive-consent")
+        );
+        let drive = parse_args(&s(&["--mode", "drive", "--drive-consent", "--text", "hi"])).unwrap();
+        assert!(drive.mode == Mode::Drive && drive.drive_consent);
+        assert!(
+            parse_args(&s(&["--drive-consent"])).is_err(),
+            "consent only goes with drive"
+        );
         assert!(
             parse_args(&s(&["--mode", "background"]))
                 .unwrap_err()

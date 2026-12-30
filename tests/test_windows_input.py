@@ -30,7 +30,7 @@ def backend(monkeypatch):
 
     monkeypatch.setattr("freefall.act.windows.time", SimpleNamespace(sleep=lambda _s: None))
     instance = WindowsBackend.__new__(WindowsBackend)
-    instance._user32 = SimpleNamespace(MapVirtualKeyW=lambda vk, mode: 30)
+    instance._user32 = SimpleNamespace(MapVirtualKeyW=lambda vk, mode: 30, GetSystemMetrics=lambda index: 0)
     instance._virtual_screen = lambda: (0, 0, 1920, 1080)
     sent: list = []
     instance._dispatch = sent.append
@@ -98,13 +98,60 @@ def test_macos_key_descriptions_keep_quartz_codes_and_flags(monkeypatch):
 def test_normalize_absolute_handles_multi_monitor_and_clamps():
     from freefall.act.windows import normalize_absolute
 
-    assert normalize_absolute(0, 0, 0, 0, 1920, 1080) == (0, 0)
-    assert normalize_absolute(1919, 1079, 0, 0, 1920, 1080) == (65535, 65535)
-    assert normalize_absolute(0, 0, -1920, -200, 3200, 1280) == (
-        round(1920 * 65535 / 3199),
-        round(200 * 65535 / 1279),
-    )
-    assert normalize_absolute(-9999, 9999, 0, 0, 1920, 1080) == (0, 65535)
+    def pixel(value, span):  # as Windows reads it
+        return value * span // 65536
+
+    for left, width in ((0, 1920), (-1920, 3200), (0, 1366), (-3840, 9600), (0, 1)):
+        for x in range(left, left + width):
+            nx, _ = normalize_absolute(x, 0, left, 0, width, 1080)
+            assert 0 <= nx <= 65535 and pixel(nx, width) == x - left
+            # The same pixel for a point inside it.
+            assert normalize_absolute(x + 0.9, 0, left, 0, width, 1080)[0] == nx
+    clamped = normalize_absolute(-9999, 9999, 0, 0, 1920, 1080)
+    assert (pixel(clamped[0], 1920), pixel(clamped[1], 1080)) == (0, 1079)
+
+
+def test_a_scroll_past_the_wheel_range_is_refused_not_reversed():
+    from freefall.act.windows import wheel_units
+
+    assert wheel_units(819) == 32760 and wheel_units(-819) == -32760
+    for lines in (820, -820):
+        with pytest.raises(ValueError, match="wheel range"):
+            wheel_units(lines)
+
+
+def test_an_emoji_of_several_code_points_is_one_call(monkeypatch):
+    from freefall.act import windows as W
+    from freefall.act.events import OSEvent
+
+    b = W.WindowsBackend.__new__(W.WindowsBackend)
+    b._user32 = SimpleNamespace(MapVirtualKeyW=lambda vk, mode: 0x1C)
+    sent: list = []
+    b._dispatch = sent.append
+    monkeypatch.setattr(W.time, "sleep", lambda s: None)
+    family = "\U0001f468\u200d\U0001f469\u200d\U0001f467"
+    b.post(OSEvent("unicode", text=f"a{family}\n\u0301"))
+    assert [len(call) for call in sent] == [2, 2 * len(family.encode("utf-16-le")) // 2, 2, 2]
+    assert sent[2][0].ki.wVk == W.VK_NAMES["return"]
+
+
+@pytest.mark.parametrize("asked", [True, False])
+def test_a_monitor_that_ends_by_itself_stops_the_run(monkeypatch, asked):
+    from freefall.act import interrupt
+    from freefall.safety.killswitch import KillSwitch
+
+    monkeypatch.setattr(interrupt.sys, "platform", "win32")
+    monitor = interrupt.UserInputMonitor(KillSwitch())
+
+    def run_hook(m):
+        m._ready.set()
+        if asked:
+            m._stopping.set()  # as stop() does
+
+    monkeypatch.setitem(sys.modules, "freefall.act.interrupt_win", SimpleNamespace(run_hook=run_hook))
+    monitor._run()
+    assert (monitor.error is None) is asked
+    assert monitor.killswitch.stopped is not asked
 
 
 def test_mouse_move_is_absolute_virtual_desk_and_tagged(backend):
@@ -118,8 +165,8 @@ def test_mouse_move_is_absolute_virtual_desk_and_tagged(backend):
     inp = sent[0][0]
     assert inp.type == W.INPUT_MOUSE
     assert inp.mi.dwFlags == (W.MOUSEEVENTF_MOVE | W.MOUSEEVENTF_ABSOLUTE | W.MOUSEEVENTF_VIRTUALDESK)
-    assert inp.mi.dx == round(959.5 * 65535 / 1919)
-    assert inp.mi.dy == round(539.5 * 65535 / 1079)
+    assert inp.mi.dx * 1920 // 65536 == 959
+    assert inp.mi.dy * 1080 // 65536 == 539
     assert inp.mi.dwExtraInfo == OUR_TAG
 
 
@@ -138,6 +185,33 @@ def test_mouse_buttons_and_double_click(backend):
     assert [i.mi.dwFlags for i in sent[-1]] == [W.MOUSEEVENTF_MOVE | W.MOUSEEVENTF_ABSOLUTE | W.MOUSEEVENTF_VIRTUALDESK]
 
 
+def test_a_left_handed_mouse_gets_the_users_left_click(backend):
+    # Idea from public PR 2754: SendInput's buttons are physical.
+    from freefall.act import windows as W
+    from freefall.act.events import OSEvent
+
+    b, sent = backend
+    swapped = True
+    b._user32.GetSystemMetrics = lambda index: int(index == W.SM_SWAPBUTTON and swapped)
+
+    def flags(*events):
+        sent.clear()
+        for kind, button, state in events:
+            b.post(OSEvent(kind, button=button, click_state=state))
+        return [i.mi.dwFlags for batch in sent for i in batch]
+
+    left, right = (W.MOUSEEVENTF_LEFTDOWN, W.MOUSEEVENTF_LEFTUP), (W.MOUSEEVENTF_RIGHTDOWN, W.MOUSEEVENTF_RIGHTUP)
+    middle = (W.MOUSEEVENTF_MIDDLEDOWN, W.MOUSEEVENTF_MIDDLEUP)
+    for button, want in (("left", right), ("right", left), ("middle", middle)):
+        assert flags(("mouse_down", button, 1), ("mouse_up", button, 1)) == list(want)
+    # A change in the settings while the button is down counts from the next click.
+    assert flags(("mouse_down", "left", 1)) == [right[0]]
+    swapped = False
+    again = [("mouse_up", "left", 1), ("mouse_down", "left", 2), ("mouse_up", "left", 2)]
+    assert flags(*again) == [right[1], *right]
+    assert flags(("mouse_down", "left", 1), ("mouse_up", "left", 1)) == list(left)
+
+
 def test_scroll_directions_and_wheel_units(backend):
     from freefall.act import windows as W
     from freefall.act.events import OSEvent
@@ -148,8 +222,8 @@ def test_scroll_directions_and_wheel_units(backend):
     assert inputs[0].mi.dwFlags & W.MOUSEEVENTF_MOVE
     wheels = [i for i in inputs if i.mi.dwFlags in {W.MOUSEEVENTF_WHEEL, W.MOUSEEVENTF_HWHEEL}]
     assert [i.mi.dwFlags for i in wheels] == [W.MOUSEEVENTF_WHEEL, W.MOUSEEVENTF_HWHEEL]
-    assert signed32(wheels[0].mi.mouseData) == -360  # 3 lines down
-    assert signed32(wheels[1].mi.mouseData) == 240  # 2 lines right
+    assert signed32(wheels[0].mi.mouseData) == -120  # 3 lines down
+    assert signed32(wheels[1].mi.mouseData) == 80  # 2 lines right
 
 
 def test_key_events_use_virtual_keys_scan_codes_and_tags(backend):
@@ -890,6 +964,29 @@ def test_init_sets_types_for_every_user32_call(monkeypatch):
         assert fn.argtypes is not None and fn.restype is not None, name
     assert len(b._user32.ToUnicodeEx.argtypes) == 7
     assert b._held_vks == set()
+
+
+@pytest.mark.parametrize(("blocked", "said"), [(True, "action failed: "), (False, "provider error: ")])
+def test_blocked_input_is_not_called_a_provider_error(monkeypatch, blocked, said):
+    from test_brain import make
+
+    brain, _, _, _ = make('press a\ndone "x"\n', max_turns=1)
+    shown: list[str] = []
+    brain.print = shown.append
+
+    async def fail(*args):
+        raise OSError("Windows blocked the input")
+
+    async def broken(*args, **kwargs):
+        raise OSError("no network")
+        yield
+
+    if blocked:
+        monkeypatch.setattr(brain.executor, "execute", fail)
+    else:
+        monkeypatch.setattr(brain.provider, "stream", broken)
+    asyncio.run(brain.run("press a"))
+    assert any(line.startswith(said) for line in shown), shown
 
 
 # public #3609, #3626 (am1938213): a grapheme cluster of several code points

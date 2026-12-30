@@ -6,23 +6,10 @@
 //! time (GetProcessTimes); a process counts as alive only while a zero-timeout
 //! wait on its handle times out (win/probe.rs), never from its exit time.
 
-use freefall_client_core::privacy::{TargetBinding, WindowInfo, is_password_manager, visible_vaults_for};
-
-/// Which monitor streams a re-enumerated layout invalidates (#748), pure:
-/// a stream (keyed by -(display index + 1)) survives only when its monitor
-/// still exists at the same index with the same handle and rect. Handles
-/// and rects arrive as plain values so this runs on any OS; the Windows
-/// backend maps its HMONITOR/RECT pairs in and drops the returned keys.
-pub fn stale_monitor_keys(old: &[(isize, [i32; 4])], new: &[(isize, [i32; 4])]) -> Vec<isize> {
-    let mut stale = Vec::new();
-    for (i, (handle, rect)) in old.iter().enumerate() {
-        let survives = new.get(i).is_some_and(|(h, r)| h == handle && r == rect);
-        if !survives {
-            stale.push(-((i as isize) + 1));
-        }
-    }
-    stale
-}
+use crate::names::{self, Asked};
+use freefall_client_core::privacy::{
+    TargetBinding, WindowInfo, any_never_shown, is_password_manager, visible_vaults_for,
+};
 
 /// A FILETIME (100 ns ticks since 1601) as one number: the process creation
 /// time that pins a pid to one process instance.
@@ -53,12 +40,21 @@ pub struct RawWindow {
     /// The window's own process image is ApplicationFrameHost.exe (read only
     /// for windows of FRAME_HOST_CLASS).
     pub frame_host: bool,
-    /// WS_EX_LAYERED or WS_EX_TRANSPARENT: may be see-through, so it never
-    /// counts as covering a password manager window behind it.
+    /// WS_EX_LAYERED or WS_EX_TRANSPARENT, or its affinity cannot be read:
+    /// what is behind it may show, so it never counts as covering a password
+    /// manager window or a password field behind it.
     pub see_through: bool,
     /// GetWindowDisplayAffinity is not WDA_NONE: left out of capture, so
     /// what is behind it shows in the frame.
     pub excluded_from_capture: bool,
+}
+
+/// `RawWindow::see_through` and `RawWindow::excluded_from_capture`. An
+/// `affinity` that cannot be read (None) says nothing: the window may be in
+/// the picture, so its own password fields count, and it may not be, so it
+/// covers nothing behind it.
+pub fn capture_flags(layered: bool, affinity: Option<u32>) -> (bool, bool) {
+    (layered || affinity.is_none(), affinity.is_some_and(|a| a != 0))
 }
 
 /// The frame every Store (UWP) app is drawn in. It belongs to
@@ -92,15 +88,29 @@ pub const FOLDER_CLASSES: [&str; 2] = ["CabinetWClass", "ExploreWClass"];
 /// (hwnd, class) in the order given. File Explorer owns the desktop and the
 /// taskbars too; reading those returns the desktop icons instead of the open
 /// folder, so while the target has a folder window the shell's windows (and
-/// any window whose class could not be read) are left out. Without a folder
-/// window nothing changes, for File Explorer and every other app.
+/// any window whose class could not be read) are left out. The shell without
+/// a folder window (the user closed it) has nothing to share: the desktop was
+/// never chosen. Any other app keeps every window.
 pub fn ax_windows(windows: &[(isize, &str)]) -> Vec<isize> {
     let folder = windows.iter().any(|(_, class)| FOLDER_CLASSES.contains(class));
+    if !folder && windows.iter().any(|(_, class)| is_shell_window(class)) {
+        return Vec::new();
+    }
     windows
         .iter()
         .filter(|(_, class)| !folder || !(class.is_empty() || is_shell_window(class)))
         .map(|(h, _)| *h)
         .collect()
+}
+
+/// The process name of File Explorer, which is the Windows shell too.
+const EXPLORER: &str = "explorer";
+
+/// Private mode may bind this window's app through it. File Explorer counts
+/// only by a folder window: its other windows are the desktop, the taskbars
+/// and the shell's own panels, and "only explorer" is no yes to those.
+fn bindable(w: &RawWindow, image: &dyn Fn(u32) -> Option<String>) -> bool {
+    FOLDER_CLASSES.contains(&w.class.as_str()) || !image(owner(w).0).is_some_and(|p| exe_matches(&p, EXPLORER))
 }
 
 /// The target's windows a Private-mode frame is captured from, and whose top
@@ -200,7 +210,12 @@ pub fn password_manager_rects_for(
         raws,
         |w| {
             let (pid, _) = owner(w);
-            w.on_screen() && is_password_manager(&exe(pid).unwrap_or_default(), &title(w.hwnd))
+            w.on_screen()
+                && match exe(pid) {
+                    Some(exe) => is_password_manager(&exe, &title(w.hwnd)),
+                    // It may be one of the apps the user never shows.
+                    None => any_never_shown(),
+                }
         },
         |w| w.on_screen() && !w.see_through && !w.excluded_from_capture,
         |w| target_pid.is_some_and(|pid| owner(w).0 == pid),
@@ -418,8 +433,8 @@ fn exe_stem(path: &str, any_case: bool) -> &str {
 }
 
 /// `--private NAME`: the executable's file stem, case-insensitive
-/// (`notepad`, `Notepad.exe`, `NOTEPAD.Exe` and a full path all match
-/// notepad.exe). Every pair the 0.2.0 rule matched still matches, so a
+/// (`notepad`, `Notepad.exe` and `NOTEPAD.Exe` all match notepad.exe; which
+/// copy a full path names is `names::is_copy`). Every pair the 0.2.0 rule matched still matches, so a
 /// mixed-case suffix only adds apps, never loses one.
 pub fn exe_matches(image_path: &str, name: &str) -> bool {
     [false, true].into_iter().any(|any_case| {
@@ -429,8 +444,13 @@ pub fn exe_matches(image_path: &str, name: &str) -> bool {
 }
 
 /// Pick the app instance for `--private NAME`: the process of the topmost
-/// visible window whose executable matches. `image` answers the image path
-/// of a pid (QueryFullProcessImageNameW).
+/// visible window whose executable matches, else of one of the programs
+/// people call by that name (`names::programs_called`; when the name is one
+/// of theirs too, as for Outlook, the topmost of them). A path picks that copy
+/// only, `pid:N` that process only, and `pid:N:start` only while it is still the
+/// one that started then. A window's title never counts: any
+/// program can write any name there. `image` answers the image path of a pid
+/// (QueryFullProcessImageNameW).
 pub fn find_target(
     windows: &[(isize, WindowInfo)],
     name: &str,
@@ -439,33 +459,78 @@ pub fn find_target(
     if let Some(refused) = refusal(name) {
         return Err(refused);
     }
-    windows
-        .iter()
-        .filter(|(_, w)| w.on_screen)
-        .find(|(_, w)| image(w.owner.pid).is_some_and(|p| exe_matches(&p, name)))
-        .map(|(_, w)| w.owner)
-        .ok_or_else(|| {
-            let missing = format!("no visible window of an app named {name:?}; start it first");
-            // Windows Terminal draws cmd, PowerShell and every other console
-            // program it hosts, so those have no window of their own and
-            // `--private cmd` finds nothing (public #919). Binding Windows
-            // Terminal instead would share every Terminal window and every
-            // tab, other programs' included, so Private mode never does that
-            // and the hint does not suggest it.
-            let terminal = windows
-                .iter()
-                .any(|(_, w)| w.on_screen && image(w.owner.pid).is_some_and(|p| exe_matches(&p, TERMINAL)));
-            if terminal && !exe_matches(name, TERMINAL) {
-                let stem = name.rsplit(['\\', '/']).next().unwrap_or(name);
-                format!(
-                    "{missing}. If it runs in Windows Terminal, Private mode cannot share it: Windows \
+    let topmost = |is_it: &dyn Fn(&str) -> bool| {
+        windows
+            .iter()
+            .filter(|(_, w)| w.on_screen)
+            .find(|(_, w)| image(w.owner.pid).is_some_and(|p| is_it(&p)))
+            .map(|(_, w)| w.owner)
+    };
+    let (found, name) = match names::asked(name) {
+        Asked::Pid(pid, start) => {
+            let of = |(_, w): &&(isize, WindowInfo)| w.on_screen && w.owner.pid == pid;
+            let Some(owner) = windows.iter().find(of).map(|(_, w)| w.owner) else {
+                return Err(format!(
+                    "no visible window of the app with the process number {pid}; choose the app again"
+                ));
+            };
+            if start.is_some_and(|start| start != owner.start_time) {
+                return Err(
+                    "the app you picked was closed, and another one has its process number now. Pick the app again"
+                        .into(),
+                );
+            }
+            (Some(owner), name)
+        }
+        Asked::Path(path) => {
+            let found = topmost(&|p| names::is_copy(p, path));
+            if found.is_none() && topmost(&|p| exe_matches(p, path)).is_some() {
+                let stem = names::program(path);
+                return Err(format!(
+                    "no visible window of the copy of {stem} in that folder, but another copy is open. Type only \
+                     {stem} to share that one"
+                ));
+            }
+            (found, path)
+        }
+        Asked::Name(name) => {
+            let called = |p: &str| names::is_called(p, name);
+            // Several programs have this name: the topmost of them.
+            let exact = if called(name) {
+                None
+            } else {
+                topmost(&|p| exe_matches(p, name))
+            };
+            (exact.or_else(|| topmost(&called)), name)
+        }
+    };
+    // Checked by its program too: a number or a name in quotes says nothing above.
+    if let Some(owner) = found {
+        let path = image(owner.pid).ok_or("the app's program cannot be read")?;
+        return refusal(&path).map_or(Ok(owner), Err);
+    }
+    Err({
+        let missing = format!("no visible window of an app named {name:?}; start it first");
+        // Windows Terminal draws cmd, PowerShell and every other console
+        // program it hosts, so those have no window of their own and
+        // `--private cmd` finds nothing (public #919). Binding Windows
+        // Terminal instead would share every Terminal window and every
+        // tab, other programs' included, so Private mode never does that
+        // and the hint does not suggest it.
+        let terminal = windows
+            .iter()
+            .any(|(_, w)| w.on_screen && image(w.owner.pid).is_some_and(|p| exe_matches(&p, TERMINAL)));
+        if terminal && !exe_matches(name, TERMINAL) {
+            let stem = name.rsplit(['\\', '/']).next().unwrap_or(name);
+            format!(
+                "{missing}. If it runs in Windows Terminal, Private mode cannot share it: Windows \
                      Terminal shows it inside a window whose tabs can hold other programs. Start it in \
                      a console window of its own (conhost.exe {stem}) and try again"
-                )
-            } else {
-                missing
-            }
-        })
+            )
+        } else {
+            missing
+        }
+    })
 }
 
 /// The executable that hosts console programs on Windows 11 (public #919).
@@ -519,14 +584,35 @@ pub fn find_target_in(
     if let Some(refused) = refusal(name) {
         return Err(refused);
     }
-    find_target(&window_infos(raws, start_time), name, image).map_err(|missing| {
+    let may_bind: Vec<RawWindow> = raws
+        .iter()
+        .filter(|w| w.visible && bindable(w, image))
+        .cloned()
+        .collect();
+    find_target(&window_infos(&may_bind, start_time), name, image).map_err(|missing| {
+        if missing.starts_with("Private mode cannot share") {
+            return missing; // refused, not missed: nothing to look for in a list
+        }
+        let hint = missing.starts_with("no visible window of an app named");
+        let missing = if exe_matches(name, EXPLORER) || names::is_called(EXPLORER, name) {
+            "File Explorer has no folder window on screen, and Private mode does not share the desktop or the \
+             taskbar. Open a folder, then try again"
+                .to_string()
+        } else {
+            missing
+        };
         let lines = considered(raws, start_time, image, title);
         if lines.is_empty() {
             return format!("{missing}. No visible window was found at all");
         }
         format!(
-            "{missing}. Windows considered (titles can name your files; edit them before sharing \
+            "{missing}.{} Windows considered (titles can name your files; edit them before sharing \
              this):\n{}",
+            if hint {
+                " If it is minimized, restore it. If its program has another name in this list, type that one."
+            } else {
+                ""
+            },
             lines.join("\n")
         )
     })
@@ -630,6 +716,18 @@ mod tests {
             password_manager_rects(&raws, &exe, &title),
             vec![[0.0, 0.0, 400.0, 300.0], [0.0, 400.0, 300.0, 200.0]]
         );
+    }
+
+    #[test]
+    fn a_window_of_an_unknown_program_is_hidden_once_there_are_apps_never_to_show() {
+        let raws = vec![raw(1, 10, [0, 0, 400, 300]), raw(2, 11, [500, 0, 900, 300])];
+        let exe = |pid: u32| (pid == 10).then(|| r"C:\fixture\FixtureApp.exe".to_string());
+        let title = |_| String::from("FixtureApp");
+        assert!(password_manager_rects(&raws, &exe, &title).is_empty());
+        freefall_client_core::privacy::set_never_shown(&["diary".into()]);
+        let hidden = password_manager_rects(&raws, &exe, &title);
+        freefall_client_core::privacy::set_never_shown(&[]);
+        assert_eq!(hidden, vec![[500.0, 0.0, 400.0, 300.0]]);
     }
 
     #[test]
@@ -1145,6 +1243,51 @@ mod tests {
     }
 
     #[test]
+    fn a_path_a_process_number_and_an_everyday_name_find_their_app() {
+        let paths = [
+            r"C:\Tools\New\Editor.exe",
+            r"C:\Tools\Old\Editor.exe",
+            r"C:\Office16\WINWORD.EXE",
+            r"C:\Games\excel.exe",
+            r"C:\Office16\OUTLOOK.EXE",
+            r"C:\WindowsApps\olk.exe",
+            r"C:\WindowsApps\WindowsTerminal.exe",
+        ];
+        let raws: Vec<RawWindow> = (1..=paths.len())
+            .map(|n| raw(n as isize, n as u32, [0, 0, 400, 300]))
+            .collect();
+        let image = |pid: u32| paths.get(pid as usize - 1).map(|p| p.to_string());
+        let find = |name: &str| find_target_in(&raws, name, &|_| Some(1), &image, &|_| String::new()).map(|t| t.pid);
+        assert_eq!(find("editor"), Ok(1), "the topmost of the two");
+        assert_eq!(find(r"C:\Tools\Old\Editor.exe"), Ok(2));
+        assert_eq!(find(" c:/tools/old/editor "), Ok(2));
+        assert_eq!(find("pid:2"), Ok(2));
+        assert_eq!(find("pid:2:1"), Ok(2));
+        let e = find("pid:2:7").unwrap_err(); // it started at 1
+        assert!(e.contains("Pick the app again"), "{e}");
+        let e = find(r"D:\Editor.exe").unwrap_err();
+        assert!(e.contains("another copy is open. Type only Editor"), "{e}");
+        assert!(find("pid:99").unwrap_err().contains("choose the app again"));
+        // The refusals hold for a process number too.
+        for name in ["pid:7", r#""WindowsTerminal""#] {
+            let e = find(name).unwrap_err();
+            assert!(
+                e.contains("cannot share Windows Terminal") && !e.contains("considered"),
+                "{name}: {e}"
+            );
+        }
+        for name in ["Word", "Microsoft Word", " word ", "winword"] {
+            assert_eq!(find(name), Ok(3), "{name}");
+        }
+        assert_eq!(find("Excel"), Ok(4));
+        // Both Outlooks show that name: the topmost; the file name still picks.
+        assert_eq!(find("Outlook"), Ok(5));
+        assert_eq!(find("olk"), Ok(6));
+        let e = find("Acme").unwrap_err();
+        assert!(e.contains("another name in this list, type that one"), "{e}");
+    }
+
+    #[test]
     fn finds_the_target_by_executable_name() {
         assert!(exe_matches(r"C:\Windows\System32\notepad.exe", "Notepad"));
         assert!(exe_matches(r"C:\x\freefall-fixture.exe", "freefall-fixture.exe"));
@@ -1507,7 +1650,7 @@ mod tests {
 
 #[cfg(test)]
 mod shell_tests {
-    use super::{ax_windows, is_shell_window, shared_windows};
+    use super::*;
 
     #[test]
     fn desktop_taskbar_and_desktop_window_classes_are_the_shell() {
@@ -1548,15 +1691,15 @@ mod shell_tests {
     }
 
     #[test]
-    fn without_a_folder_window_explorer_keeps_every_window() {
-        // Windows 11 explorer.exe also owns XAML helper windows; with no folder
-        // open, the desktop is still the thing to read, not a helper window.
+    fn without_a_folder_window_explorer_shares_nothing() {
+        // The user closed the folder: the desktop, the taskbar and the XAML
+        // helper windows explorer.exe also owns were never chosen.
         let no_folder = [
             (1, "Progman"),
             (2, "Shell_TrayWnd"),
             (3, "XamlExplorerHostIslandWindow"),
         ];
-        assert_eq!(ax_windows(&no_folder), vec![1, 2, 3]);
+        assert!(ax_windows(&no_folder).is_empty());
     }
 
     #[test]
@@ -1567,13 +1710,44 @@ mod shell_tests {
     }
 
     #[test]
-    fn other_apps_and_a_shell_only_target_are_unchanged() {
+    fn other_apps_are_unchanged() {
         let notepad = [(7, "Notepad"), (8, "#32770")];
         assert_eq!(ax_windows(&notepad), vec![7, 8]);
-        // Nothing but the desktop: still read it rather than nothing.
-        let desktop = [(1, "Progman"), (2, "Shell_TrayWnd")];
-        assert_eq!(ax_windows(&desktop), vec![1, 2]);
         assert!(ax_windows(&[]).is_empty());
+    }
+
+    #[test]
+    fn only_explorer_binds_a_folder_window_never_the_desktop_or_the_taskbar() {
+        let w = |hwnd, pid, class: &str| RawWindow {
+            hwnd,
+            pid,
+            visible: true,
+            bounds: [0, 0, 100, 100],
+            class: class.into(),
+            ..Default::default()
+        };
+        let image = |pid: u32| {
+            Some(match pid {
+                1 | 3 => r"C:\Windows\explorer.exe".to_string(),
+                _ => r"C:\Apps\notes.exe".to_string(),
+            })
+        };
+        let find = |raws: &[RawWindow], name: &str| {
+            find_target_in(raws, name, &|_| Some(5), &image, &|_| String::new()).map(|t| t.pid)
+        };
+        let shell = [w(1, 1, "Shell_TrayWnd"), w(2, 2, "Notes"), w(3, 1, "Progman")];
+        for name in ["explorer", "Explorer.exe", r"C:\Windows\explorer.exe"] {
+            let e = find(&shell, name).unwrap_err();
+            assert!(
+                e.contains("no folder window on screen") && e.contains("Open a folder"),
+                "{e}"
+            );
+        }
+        // Folder windows in a process of their own: that one, not the shell.
+        let folder = [shell.to_vec(), vec![w(4, 3, "CabinetWClass")]].concat();
+        assert_eq!(find(&folder, "explorer"), Ok(3));
+        // Other apps are found as before.
+        assert_eq!(find(&shell, "notes"), Ok(2));
     }
 
     #[test]
@@ -1589,9 +1763,9 @@ mod shell_tests {
         ];
         let class = |h: isize| ["", "Progman", "Shell_TrayWnd", "CabinetWClass"][h as usize].to_string();
         assert_eq!(shared_windows(order.clone(), class), vec![(3, rect(753.0, 420.0))]);
-        // No folder open: unchanged (the desktop is all there is to share).
+        // The folder was closed: nothing is left to share.
         let desktop = vec![order[0], order[2]];
-        assert_eq!(shared_windows(desktop.clone(), class), desktop);
+        assert!(shared_windows(desktop, class).is_empty());
         // Any other app keeps every window, in paint order.
         let notepad = vec![(7, rect(800.0, 600.0)), (8, rect(300.0, 200.0))];
         let classes = |h: isize| if h == 7 { "Notepad" } else { "#32770" }.to_string();
@@ -1599,33 +1773,81 @@ mod shell_tests {
     }
 }
 
+/// What the shell opens for an `open` line: a web address or an existing
+/// path as it is, a known app's executable for its everyday name, or the
+/// name itself (Windows finds apps through App Paths and PATH). Refused:
+/// anything that carries arguments or a script host, so a line can never
+/// become a command.
+pub fn open_target(name: &str) -> Result<String, String> {
+    let name = name.trim().trim_matches('"');
+    if name.is_empty() {
+        return Err("bad_command: open needs a name".into());
+    }
+    let lower = name.to_ascii_lowercase();
+    if lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:") {
+        return Ok(name.to_string());
+    }
+    if std::path::Path::new(name).exists() {
+        return Ok(name.to_string());
+    }
+    const SCRIPT_HOSTS: [&str; 8] = [
+        "cmd",
+        "powershell",
+        "pwsh",
+        "wscript",
+        "cscript",
+        "mshta",
+        "rundll32",
+        "regsvr32",
+    ];
+    let stem = lower.trim_end_matches(".exe");
+    if SCRIPT_HOSTS.contains(&stem)
+        || name.contains(['&', '|', '<', '>', '^', '%'])
+        || lower.contains(" -")
+        || lower.contains(" /")
+    {
+        return Err(format!(
+            "bad_command: open takes an app, a folder or a web address, not {name:?}"
+        ));
+    }
+    Ok(match stem {
+        "calculator" => "calc",
+        "file explorer" | "files" | "explorer" => "explorer",
+        "paint" => "mspaint",
+        "settings" => "ms-settings:",
+        "edge" | "microsoft edge" => "msedge",
+        "word" => "winword",
+        "notepad" => "notepad",
+        other => other,
+    }
+    .to_string())
+}
+
 #[cfg(test)]
-mod layout_tests {
-    use super::stale_monitor_keys;
-
-    fn m(handle: isize, rect: [i32; 4]) -> (isize, [i32; 4]) {
-        (handle, rect)
-    }
+mod open_tests {
+    use super::open_target;
 
     #[test]
-    fn unchanged_layout_keeps_every_stream() {
-        let a = vec![m(1, [0, 0, 100, 100]), m(2, [100, 0, 100, 100])];
-        assert!(stale_monitor_keys(&a, &a).is_empty());
-    }
-
-    #[test]
-    fn moved_monitor_drops_only_its_stream() {
-        let old = vec![m(1, [0, 0, 100, 100]), m(2, [100, 156, 200, 200])];
-        let new = vec![m(1, [0, 0, 100, 100]), m(2, [100, 0, 200, 200])];
-        assert_eq!(stale_monitor_keys(&old, &new), vec![-2]);
-    }
-
-    #[test]
-    fn replugged_or_reordered_monitors_drop_their_streams() {
-        let old = vec![m(1, [0, 0, 100, 100]), m(2, [100, 0, 100, 100])];
-        let new = vec![m(7, [0, 0, 100, 100]), m(8, [100, 0, 100, 100])];
-        assert_eq!(stale_monitor_keys(&old, &new), vec![-1, -2]);
-        let shorter = vec![m(1, [0, 0, 100, 100])];
-        assert_eq!(stale_monitor_keys(&old, &shorter), vec![-2]);
+    fn names_paths_and_addresses_open_and_commands_do_not() {
+        assert_eq!(open_target("Calculator").unwrap(), "calc");
+        assert_eq!(open_target("notepad.exe").unwrap(), "notepad");
+        assert_eq!(
+            open_target("https://example.com/a?b=1").unwrap(),
+            "https://example.com/a?b=1"
+        );
+        assert_eq!(open_target("Spotify").unwrap(), "spotify");
+        let here = std::env::temp_dir();
+        assert_eq!(open_target(here.to_str().unwrap()).unwrap(), here.to_str().unwrap());
+        for bad in [
+            "cmd",
+            "powershell.exe",
+            "notepad & calc",
+            "app -arg",
+            "x /c y",
+            "mshta",
+            "",
+        ] {
+            assert!(open_target(bad).is_err(), "{bad:?}");
+        }
     }
 }

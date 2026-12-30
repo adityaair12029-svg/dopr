@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import errno
+import io
 import json
 import os
 import shutil
@@ -437,6 +438,8 @@ def _local_server_status(r, url: str, *, ollama_model: str = "") -> str:
 async def _local_servers(cfg: Config, transport=None) -> list[tuple[str, str]]:
     import httpx
 
+    from .providers.socks import system_transport
+
     out = []
     selected_vendor, selected_model = split_spec(cfg.provider)
     # Ollama may serve cloud models that do not appear in the local list.
@@ -449,7 +452,7 @@ async def _local_servers(cfg: Config, transport=None) -> list[tuple[str, str]]:
     local_timeout = httpx.Timeout(5.0, connect=0.5)
     async with (
         httpx.AsyncClient(timeout=local_timeout, trust_env=False, transport=transport) as local_c,
-        httpx.AsyncClient(timeout=0.5, transport=transport) as remote_c,
+        httpx.AsyncClient(timeout=0.5, transport=transport or system_transport()) as remote_c,
     ):
         for vendor in ("ollama", "lmstudio", "vllm"):
             try:
@@ -822,7 +825,7 @@ def _voice_language_report(cfg: Config) -> tuple[str, str | None] | None:
         if spec not in local_speech.MODELS:
             continue
         problem = local_speech.problem(spec)
-        if problem in (local_speech.UNSUPPORTED, local_speech.NO_RUNTIME):
+        if problem in (local_speech.UNSUPPORTED, local_speech.NO_RUNTIME, local_speech.NO_VC_RUNTIME):
             return warning, f"Once local speech is available, choose a supported --stt-language ({choices})."
         if problem is None:
             return warning, advice + f"try --stt {spec}."
@@ -1779,6 +1782,19 @@ def cmd_bench(args) -> int:
 
 
 # ---------------------------------------------------------------------- models
+KEY_CHECK_VENDORS = ("openai", "anthropic", "gemini", "openrouter", "deepseek")
+
+
+def cmd_key_check(args) -> int:
+    """One JSON line with the verdict (for the app's key field). The key is read
+    from stdin so it is never in a process list, and is never printed."""
+    from . import key_check
+
+    key = sys.stdin.readline(key_check.MAX_KEY + 2)
+    print(json.dumps({"verdict": key_check.check(args.key_vendor, key, _config_from_args(args))}))
+    return 0
+
+
 def cmd_models(args) -> int:
     """Public model list of OpenRouter or Vercel AI Gateway, no key sent."""
     from . import catalog
@@ -1907,6 +1923,11 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--stt-language", metavar="CODE", help=STT_LANGUAGE_HELP)
     d.set_defaults(func=cmd_doctor)
 
+    kc = sub.add_parser("key-check", help="ask a provider whether an API key works (the key is read from stdin)")
+    kc.add_argument("--config", help="TOML config path")
+    kc.add_argument("--provider", dest="key_vendor", required=True, choices=sorted(KEY_CHECK_VENDORS))
+    kc.set_defaults(func=cmd_key_check)
+
     m = sub.add_parser("models", help="list a provider's public models (OpenRouter, Vercel AI Gateway); no key is sent")
     m.add_argument("--config", help="TOML config path")
     m.add_argument("--provider", dest="catalog_vendor", required=True, choices=["openrouter", "vercel"])
@@ -1974,7 +1995,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--only-named-hosted",
         action="store_true",
         help="use a hosted safety checker or speech-to-text only when you named it (config file, "
-        "FREEFALL_DECIDER / FREEFALL_STT or --decider / --stt), never just because its key is set",
+        "FREEFALL_DECIDER / FREEFALL_STT or --decider / --stt) or saved its key in the app, never just because "
+        "its key is set",
+    )
+    serve.add_argument(
+        "--owner-token-stdin",
+        action="store_true",
+        help="for an app that starts this brain: read its owner token from the first line on stdin "
+        "(FREEFALL_OWNER_TOKEN in the environment does the same, but other programs can read it there)",
     )
     serve.set_defaults(func=cmd_serve)
     speech = sub.add_parser("speech-model", help="on-device speech-to-text: download, check or remove the model")
@@ -2215,10 +2243,16 @@ def exit_with_app(stdin=None) -> None:
     """Freefall.app keeps our stdin open; when the app goes away (even a crash
     or force quit) stdin closes and the brain it started exits with it, so a
     stale brain with old keys never outlives the app. The SIGTERM runs the
-    normal shutdown (run_until_terminated), with its hard stop."""
+    normal shutdown (run_until_terminated), with its hard stop. On Windows a
+    SIGTERM kills at once and leaves the control file behind, so there the
+    shutdown comes from an interrupt, as with Ctrl+C, and the SIGTERM is the
+    hard stop."""
+    import _thread
     import signal
     import threading
 
+    stream = stdin or sys.stdin.buffer
+    poll = _pipe_poller(stream) if sys.platform == "win32" else None
     if stdin is not None:
         read = stdin.read
     else:
@@ -2232,13 +2266,65 @@ def exit_with_app(stdin=None) -> None:
 
     def watch():
         try:
-            while read(4096):
-                pass
+            if poll is not None:
+                # Windows: never sit in a blocking read on the pipe. A pending
+                # synchronous ReadFile on stdin blocks every other use of that
+                # handle, and a DLL whose C runtime looks at the standard
+                # handles while it loads (numpy's, for the local speech model)
+                # then holds the loader lock forever: the next import in any
+                # thread hangs, and Live never started (Windows port).
+                while poll():
+                    time.sleep(0.25)
+            else:
+                while read(4096):
+                    pass
         except (OSError, ValueError):
             pass
+        if sys.platform == "win32":
+            _thread.interrupt_main()
+            time.sleep(SHUTDOWN_GRACE_S)
         os.kill(os.getpid(), signal.SIGTERM)
 
     threading.Thread(target=watch, name="exit-with-app", daemon=True).start()
+
+
+def _pipe_poller(stream):
+    """Windows: a function that reads what is waiting in the pipe behind
+    `stream` without blocking and says whether the other end is still open,
+    or None when `stream` is not a pipe (a console, a file)."""
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    try:
+        handle = msvcrt.get_osfhandle(stream.fileno())
+    except (OSError, ValueError, AttributeError):
+        return None
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    peek = kernel32.PeekNamedPipe
+    peek.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.c_void_p,
+    ]
+    peek.restype = wintypes.BOOL
+    available = wintypes.DWORD()
+    if not peek(handle, None, 0, None, ctypes.byref(available), None):
+        if ctypes.get_last_error() == 109:  # ERROR_BROKEN_PIPE: already closed
+            return lambda: False
+        return None  # not a pipe
+
+    def poll() -> bool:
+        if not peek(handle, None, 0, None, ctypes.byref(available), None):
+            return False  # the app closed its end
+        if available.value:
+            os.read(stream.fileno(), available.value)  # only what is there: never blocks
+        return True
+
+    return poll
 
 
 SHUTDOWN_GRACE_S = 5.0  # a brain whose shutdown hangs is stopped hard after this
@@ -2293,8 +2379,37 @@ def run_until_terminated(main, *, grace=SHUTDOWN_GRACE_S, hard_stop=None) -> boo
     return ended_by_term
 
 
+def _keep_unnamed(cfg: Config) -> list[str]:
+    """`serve --only-named-hosted`: the safety check and speech-to-text go only
+    to a company the user named. Saving its key in the app names it too; a key
+    that was only in the environment the app was started from does not."""
+    from .safety.egress import keep_unnamed_local
+
+    saved = set(filter(None, os.environ.get(APP_KEYS_ENV, "").split(",")))
+
+    def key_saved(spec: str) -> bool:
+        vendors = _key_vendors(spec)
+        return bool(vendors) and all(cfg.api_key_source(v) in saved for v in vendors)
+
+    own_stt = PLANNER_STT.get(_key_vendor(cfg.provider) or "")
+    if "stt" not in cfg.named and _vendor_has_key(cfg, cfg.stt) and not key_saved(cfg.stt):
+        # What serve_notes does when that key is not there at all.
+        if own_stt and key_saved(own_stt):
+            cfg.stt = own_stt
+    also_named = [job for job in ("decider", "stt") if key_saved(getattr(cfg, job))]
+    return keep_unnamed_local(cfg, "this brain sends data only to hosted services you named", also_named=also_named)
+
+
 def cmd_serve(args):
-    from .server import bind_address, check_serve_host, serve
+    try:
+        return _serve(args)
+    except KeyboardInterrupt:
+        # Ctrl+C, or on Windows the app that went away (exit_with_app).
+        return 0
+
+
+def _serve(args):
+    from .server import bind_address, check_serve_host, read_owner_token, serve
     from .typed_text import scrub_console
 
     allow_remote = bool(getattr(args, "allow_remote", False))
@@ -2303,6 +2418,14 @@ def cmd_serve(args):
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    owner_token = None
+    if getattr(args, "owner_token_stdin", False):
+        fd = sys.stdin.fileno()
+        try:
+            owner_token = read_owner_token(lambda n: os.read(fd, n))
+        except (OSError, ValueError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
 
     # The app keeps this process's output as brain.log: a typed value in any
     # line (an error, a traceback) prints as its length and kind only.
@@ -2311,22 +2434,20 @@ def cmd_serve(args):
     if getattr(args, "runs_dir", None):
         cfg.log_sessions = True
     if getattr(args, "only_named_hosted", False):
-        from .safety.egress import keep_unnamed_local
-
-        cfg.kept_local += keep_unnamed_local(cfg, "this brain sends data only to hosted services you named")
+        cfg.kept_local += _keep_unnamed(cfg)
     print(interpreter_line(), flush=True)
     if cfg.provider_note:
         print(f"note: {cfg.provider_note}", flush=True)
     for note in serve_notes(cfg):
         print(f"note: {note}", flush=True)
-    if os.environ.get("FREEFALL_EXIT_WITH_APP") == "1":
-        exit_with_app()
     from .audio import local_speech
 
     if local_speech.is_local(cfg.stt):
         if why := local_speech.problem(cfg.stt):
             print(f"note: push to talk will not work yet. {why}", flush=True)
         local_speech.preload(cfg.stt)
+    elif cfg.stt == "off" and "stt" not in cfg.named and (spec := local_speech.downloaded()):
+        local_speech.preload(spec)  # push to talk falls back to it: the first request need not wait
     if cfg.pointer and cfg.pointer.strip().lower() not in ("off", "none"):
         from .point import PointerError, pointer_url
 
@@ -2351,7 +2472,11 @@ def cmd_serve(args):
     if notice := gate_profile_notice(cfg):
         print(notice, file=sys.stderr, flush=True)  # only off main: main's output is unchanged
 
+    bound = False
+
     def listening():
+        nonlocal bound
+        bound = True
         # Printed only once the port is bound: a port already in use used to
         # print "listening" first and the error after it (#1048).
         print(
@@ -2360,10 +2485,16 @@ def cmd_serve(args):
             flush=True,
         )
 
+    async def serve_while_the_app_is_there():
+        # Watched once the loop runs: the stop then cancels serve, instead of
+        # landing while asyncio still builds the loop.
+        if os.environ.get("FREEFALL_EXIT_WITH_APP") == "1":
+            exit_with_app()
+        token = {"owner_token": owner_token} if owner_token else {}
+        await serve(args.host, args.port, cfg, on_listening=listening, allow_remote=allow_remote, **token)
+
     try:
-        run_until_terminated(
-            lambda: serve(args.host, args.port, cfg, on_listening=listening, allow_remote=allow_remote)
-        )
+        run_until_terminated(serve_while_the_app_is_there)
     except OSError as exc:
         # 48 on macOS, 98 on Linux; Windows sockets report WSAEADDRINUSE (10048).
         if exc.errno in (errno.EADDRINUSE, getattr(errno, "WSAEADDRINUSE", None)):
@@ -2378,9 +2509,28 @@ def cmd_serve(args):
         if isinstance(exc, socket.gaierror):
             print(f"error: cannot listen on {args.host}:{args.port}: {exc.strerror or exc}", file=sys.stderr)
             return 2
+        if not bound and (why := bind_refused(exc, args.host, args.port)):
+            print(f"error: {why}", file=sys.stderr)
+            return 2
         raise
-    except KeyboardInterrupt:
-        return 0
+
+
+def bind_refused(exc: OSError, host: str, port: int) -> str | None:
+    """Plain words for an address the system does not let this brain listen on,
+    or None. Windows keeps ranges of ports for Hyper-V, WSL and Docker and
+    answers 10013 there; asyncio can pass that on as EACCES."""
+    if exc.filename is not None:
+        return None  # a file, not the port
+    code = getattr(exc, "winerror", None) or exc.errno
+    if code in (10013, errno.EACCES):
+        kept = " (Windows keeps some ports for itself)" if sys.platform == "win32" else ""
+        return (
+            f"this computer does not let the brain listen on port {port}{kept}. "
+            "Start the brain with another --port and point the client at the same port."
+        )
+    if code in (10049, errno.EADDRNOTAVAIL):
+        return f"{host} is not an address of this computer. Start the brain with --host 127.0.0.1."
+    return None
 
 
 def cmd_speech_model(args):
@@ -2458,5 +2608,17 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
 
+def entry(argv: list[str] | None = None) -> int:
+    """The `freefall` command, `python -m freefall` and `-m freefall.cli` (how
+    the apps start the brain). Redirected output on Windows uses the ANSI code
+    page: a character it lacks (in a user name, so in the path of this Python)
+    is written as an escape such as \\u4e2d instead of ending the command.
+    main() leaves a caller's streams as they are."""
+    for stream in (sys.stdout, sys.stderr):
+        if isinstance(stream, io.TextIOWrapper):
+            stream.reconfigure(errors="backslashreplace")
+    return main(argv)
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(entry())

@@ -12,7 +12,8 @@
 //!   and focused by element ([`uia`], `win::ax`).
 //! - input: UIA patterns (Invoke, Toggle, Select, Value, SetFocus) for
 //!   element lines and posted window messages for raw lines in background
-//!   mode, never moving the pointer ([`background`]); SendInput tagged with
+//!   mode, never moving the pointer ([`background`]), or the control at the
+//!   point where an app ignores those ([`surface`]); SendInput tagged with
 //!   EVENT_TAG only in drive mode, refused while a modifier is held ([`keys`]).
 //! - user monitor: low-level keyboard and mouse hooks; Esc twice stops
 //!   everything, user input takes over ([`hooks`], `win::monitor`).
@@ -23,11 +24,19 @@
 
 pub mod background;
 pub mod brain;
+pub mod desk;
+pub mod displays;
+pub mod elevated;
 pub mod frame;
+pub mod front;
 pub mod hooks;
 pub mod keys;
 pub mod launch;
 pub mod layout;
+pub mod names;
+pub mod secrets;
+pub mod surface;
+pub mod tray;
 pub mod uia;
 pub mod winlist;
 
@@ -36,6 +45,7 @@ pub mod win;
 
 use freefall_client_core::consent::Gate;
 use freefall_client_core::fakes;
+use freefall_client_core::privacy::TargetBinding;
 use freefall_client_core::runner::{self, Args, FAKE_TARGET, RunHooks};
 
 pub const CLIENT_NAME: &str = concat!(
@@ -49,13 +59,20 @@ pub const CLIENT_NAME: &str = concat!(
 pub fn disclosure(a: &Args) -> String {
     let what = match &a.private {
         Some(name) => format!("only the windows of {name} (Private mode)"),
-        None => "your full screen (display 1)".into(),
+        None => format!("your full screen (display {})", a.display.unwrap_or(1)),
+    };
+    let what = if a.live {
+        format!("{what} and your microphone (Live)")
+    } else if a.voice == Some(freefall_client_core::runner::Voice::Mic) {
+        format!("{what} and your microphone until you press Enter")
+    } else {
+        what
     };
     format!(
         "Freefall is sharing {what} with the brain at {} until this run ends. \
          Windows draws a yellow border around what is shared. Press Esc twice to stop everything. \
-         Esc twice may not reach Freefall while a window running as administrator has focus; \
-         click another window first, or close this terminal to stop.",
+         While a window running as administrator has focus, Esc twice cannot reach Freefall, so it \
+         neither clicks nor types until you click another window; close this terminal to stop it.",
         a.brain
     )
 }
@@ -63,7 +80,11 @@ pub fn disclosure(a: &Args) -> String {
 /// The binary: `--fake` runs the fake backends on any OS; otherwise the real
 /// Windows backends (Windows only).
 pub fn main() -> i32 {
-    let a = match runner::cli_args() {
+    // Asked alone: which numbers `--display` takes. Nothing is captured.
+    if std::env::args().skip(1).eq(["--list-displays"]) {
+        return runner::exit_code(list_displays().map(|lines| println!("{lines}")));
+    }
+    let a = match runner::cli_args(CLIENT_NAME) {
         Ok(a) => a,
         Err(code) => return code,
     };
@@ -79,9 +100,25 @@ pub fn main() -> i32 {
     runner::exit_code(result)
 }
 
+#[cfg(windows)]
+fn list_displays() -> Result<String, String> {
+    win::init()?;
+    let lines: Vec<String> = win::displays::list()?.iter().map(displays::Display::line).collect();
+    Ok(lines.join("\n"))
+}
+
+#[cfg(not(windows))]
+fn list_displays() -> Result<String, String> {
+    Err("--list-displays runs on Windows only".into())
+}
+
 /// A real run, with the bundled brain started first when none listens
 /// (public #1213), before anything is shared.
-fn run_real(a: &Args, print: impl FnMut(String)) -> Result<(), String> {
+fn run_real(a: &Args, mut print: impl FnMut(String)) -> Result<(), String> {
+    // An app that is not there, or is refused, is said before a brain starts.
+    // A run without a task binds no app (see below), so it looks for none.
+    let task = a.text.is_some() || a.voice.is_some() || a.live;
+    let target = if task { private_target(a, &mut print)? } else { None };
     let exe = std::env::current_exe().unwrap_or_default();
     let ensured = brain::ensure(&a.brain, &exe, brain::START_WAIT)?;
     let mut started = ensured.started;
@@ -99,7 +136,7 @@ fn run_real(a: &Args, print: impl FnMut(String)) -> Result<(), String> {
     // A run without --text only checks the connection: no capture backend,
     // no input hooks; the fake ones stand in and no frame is sent. It still
     // proves the token of the brain this run started.
-    let result = if a.text.is_none() {
+    let result = if !task {
         let backends = fakes::backends(None).0;
         let hooks = RunHooks {
             owner_token,
@@ -107,7 +144,7 @@ fn run_real(a: &Args, print: impl FnMut(String)) -> Result<(), String> {
         };
         runner::run_with_output(CLIENT_NAME, a, backends, hooks, print)
     } else {
-        real(a, owner_token, print)
+        real(a, target, owner_token, print)
     };
     match &mut started {
         // The brain this run started: if it died, its own output says why.
@@ -129,25 +166,59 @@ pub fn explain(error: String) -> String {
     }
 }
 
+/// The app `--private` names, found or opened (None: the full screen).
 #[cfg(windows)]
-fn real(a: &Args, owner_token: Option<String>, mut output: impl FnMut(String)) -> Result<(), String> {
+fn private_target(a: &Args, output: &mut impl FnMut(String)) -> Result<Option<TargetBinding>, String> {
     win::init()?;
     // Background and Drive open the app they are asked to share when it is
     // not running yet (launch.rs); Dry run and Guide only look for it.
     let windows_dir = launch::windows_dir(std::env::var_os("SystemRoot"));
-    let target = match a.private.as_deref() {
-        Some(name) => Some(launch::find_or_open(
-            name,
-            a.mode,
-            &windows_dir,
-            &mut |n: &str| win::find_target(n),
-            &mut win::find_folder_target,
-            &mut |l: &launch::Launch| launch::start(l, &windows_dir, win::spawn_alone),
-            launch::OPEN_WAIT,
-            launch::OPEN_POLL,
-            &mut output,
-        )?),
-        None => None,
+    let Some(name) = a.private.as_deref() else {
+        return Ok(None);
+    };
+    let target = launch::find_or_open(
+        name,
+        a.mode,
+        &windows_dir,
+        &mut |n: &str| win::find_target(n),
+        &mut win::find_folder_target,
+        &mut |l: &launch::Launch| launch::start(l, &windows_dir, win::spawn_alone),
+        launch::OPEN_WAIT,
+        launch::OPEN_POLL,
+        output,
+    )?;
+    if win::probe::outranked(target.pid) {
+        output(elevated::before_the_run(&shared_name(name, target), a.mode)?);
+    }
+    Ok(Some(target))
+}
+
+/// What the brain and the user hear the app called.
+#[cfg(windows)]
+fn shared_name(name: &str, target: TargetBinding) -> String {
+    names::shared_as(name, win::probe::image_path(target.pid).as_deref())
+}
+
+#[cfg(not(windows))]
+fn private_target(_: &Args, _: &mut impl FnMut(String)) -> Result<Option<TargetBinding>, String> {
+    Ok(None)
+}
+
+#[cfg(windows)]
+fn real(
+    a: &Args,
+    target: Option<TargetBinding>,
+    owner_token: Option<String>,
+    output: impl FnMut(String),
+) -> Result<(), String> {
+    // From here on the app goes by its program's name: a path or a process
+    // number stays on this PC.
+    let a = &Args {
+        private: match (target, a.private.as_deref()) {
+            (Some(t), Some(name)) => Some(shared_name(name, t)),
+            _ => None,
+        },
+        ..a.clone()
     };
     let backends = win::backends(target, a.mode == freefall_client_core::protocol::Mode::Background)?;
     let monitor = win::monitor::Monitor::start()?;
@@ -159,19 +230,31 @@ fn real(a: &Args, owner_token: Option<String>, mut output: impl FnMut(String)) -
         // What is shared, printed once the user said yes.
         consent: Some(Gate::terminal(a.yes).sharing(disclosure(a))),
         owner_token,
+        // Opened by the runner after consent, and only for --voice and --live.
+        mic: Some(Box::new(win::audio::open_mic)),
+        // The Live model's voice, only with --live --speak.
+        speaker: if a.live && a.speak {
+            Some(win::audio::open_speaker()?)
+        } else {
+            None
+        },
+        control: None,
+        // open lines in Drive: the Windows shell.
+        opener: Some(Box::new(win::open::open_line)),
+        base_url: None,
         window_changed: None,
     };
     runner::run_with_output(CLIENT_NAME, a, backends, hooks, output)
 }
 
 #[cfg(not(windows))]
-fn real(a: &Args, owner_token: Option<String>, _: impl FnMut(String)) -> Result<(), String> {
+fn real(a: &Args, _: Option<TargetBinding>, owner_token: Option<String>, _: impl FnMut(String)) -> Result<(), String> {
     let _ = RunHooks {
         target: FAKE_TARGET,
         user_events: Box::new(Vec::new),
         consent: Some(Gate::terminal(a.yes)),
         owner_token,
-        window_changed: None,
+        ..RunHooks::fake()
     };
     Err("the real Windows backends run on Windows only; use --fake here".into())
 }
@@ -195,8 +278,14 @@ mod tests {
             disclosure(&full).contains("running as administrator has focus"),
             "the hooks' known gap is said"
         );
+        let second = runner::parse_args(&["--display".to_string(), "2".to_string()]).unwrap();
+        assert!(disclosure(&second).contains("your full screen (display 2)"));
         let private = runner::parse_args(&["--private".to_string(), "notepad".to_string()]).unwrap();
         assert!(disclosure(&private).contains("only the windows of notepad"));
+        let talk = runner::parse_args(&["--voice".to_string()]).unwrap();
+        assert!(disclosure(&talk).contains("your microphone until you press Enter"));
+        let live = runner::parse_args(&["--live".to_string()]).unwrap();
+        assert!(disclosure(&live).contains("your microphone (Live)"));
     }
 
     #[test]
@@ -217,7 +306,7 @@ mod tests {
     fn real_backends_say_where_they_run() {
         #[cfg(not(windows))]
         assert!(
-            real(&runner::parse_args(&[]).unwrap(), None, |_| {})
+            real(&runner::parse_args(&[]).unwrap(), None, None, |_| {})
                 .unwrap_err()
                 .contains("Windows only")
         );

@@ -224,15 +224,17 @@ accepted yet asks again, as the Mac app's disclosure does. `--fake` runs send
 the fixture frame and do not ask.
 
 Owner proof: a launcher that starts the brain (AppRun, `freefall.cmd`, the
-Windows client's own start) gives it a fresh 32-byte token in
-`FREEFALL_OWNER_TOKEN`, and the client the same token with
+Windows client's own start) gives it a fresh 32-byte token: the Windows
+client on the brain's stdin (`serve --owner-token-stdin`), the other two in
+`FREEFALL_OWNER_TOKEN`. They give the client the same token with
 `FREEFALL_OWNER_BRAIN` naming that brain's URL. The client proves the token
 with HMAC-SHA256 over a fresh nonce in `session.create` and stops with "brain
 not verified" before any frame unless the brain proves it back in
 `session.created` (the Mac app's handshake, `core/src/owner.rs`). A brain the
 launch did not start is used but named: "brain not verified: this launch did
-not start the brain". The Windows client starts its brain on the next free
-port when another program (not a Freefall brain) holds the asked one.
+not start the brain". The Windows client starts its brain on another free
+port when another program, or a brain that serves another Freefall, holds the
+asked one, and when Windows keeps that port for itself (Hyper-V, WSL, Docker).
 `FREEFALL_OWNER_BRAIN` names the brain the token is for, so a token in the
 environment is never offered to a brain at another address. Until the proof
 matches, the client acts on nothing the brain sends. A brain started with a
@@ -242,5 +244,5 @@ client says another Freefall is running and to close it first, and exits 3.
 
 Dependencies are pinned exactly in `Cargo.toml` and fixed with checksums in
 `Cargo.lock`; build with `--locked`. Add one only pinned, with a reason.
-Linux: `x11rb` 0.13.2, `zbus` 5.13.2 (pure Rust), `jpeg-encoder` 0.6.1 (pure
+Linux: `x11rb` 0.13.2, `zbus` 5.19.1 (pure Rust), `jpeg-encoder` 0.6.1 (pure
 Rust, all OSes), `pipewire` 0.9.2 (optional, needs libpipewire-0.3 and clang).

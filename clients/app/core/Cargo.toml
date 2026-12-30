@@ -1,0 +1,38 @@
+[package]
+name = "freefall-app-core"
+description = "Freefall desktop app, OS-neutral part: brain launcher, session bridge, key storage, i18n"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+freefall-client-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+# OS credential store: Keychain, Credential Manager. Keys never leave it except
+# as the brain's environment. Linux talks to the Secret Service directly: keyring
+# 3 needs zbus 4, which has open advisories (RUSTSEC-2026-0724, RUSTSEC-2026-0740).
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+keyring = { version = "=3.6.3", default-features = false, features = ["apple-native", "windows-native"] }
+
+# The real OS backends, by target.
+[target.'cfg(target_os = "linux")'.dependencies]
+freefall-linux = { path = "../../linux" }
+# Session-bus name checks for the permissions page (same pin as the Linux client).
+zbus = { version = "=5.19.2", default-features = false, features = ["blocking-api", "async-io"] }
+# The keys: Secret Service (GNOME Keyring, KWallet) over the same zbus, pure Rust.
+secret-service = { version = "=5.1.0", default-features = false, features = ["rt-async-io-crypto-rust"] }
+
+[target.'cfg(windows)'.dependencies]
+freefall-windows = { path = "../../windows" }
+# Microphone (WASAPI) and spoken replies (WinRT): pure Rust on Windows, so no
+# system library. On Linux the app drives pw-record/arecord and spd-say instead
+# (cpal needs ALSA headers, tts needs speech-dispatcher headers at build time).
+cpal = { version = "=0.18.2", default-features = false }
+tts = { version = "=0.26.3", default-features = false }
+
+[dev-dependencies]
+tungstenite.workspace = true
