@@ -5,6 +5,7 @@ import asyncio
 import pytest
 
 from freefall.providers.base import ProviderError
+from freefall.commands import parse_line
 from freefall.types import DisplayGeometry, Frame
 
 from test_guide import guide_brain
@@ -57,6 +58,61 @@ def test_inspect_queries_the_center_of_the_visible_pixels(region, center):
     asyncio.run(brain.run("Explain the field"))
     assert seen == [(-300 + 2 * center[0], -50 + 2 * center[1])]
     assert brain.provider.calls[1]["images"] == 2
+
+
+@pytest.mark.parametrize("repeat", ["inspect 96 64 80 70", "inspect 96 64 32 32"])
+def test_inspect_sends_each_visible_region_once_per_request(repeat):
+    first = "inspect 96 64 80 70"
+    other = "inspect 4 5 32 32"
+    brain, recorder = guide_brain([f"{first}\n{other}\n{repeat}\n", f"{first}\n", 'say "OK"\n'])
+    try:
+        result = asyncio.run(brain.run("Explain the fields"))
+        assert result.status == "done"
+        assert recorder.seen[:3] == [first, other, repeat]
+        calls = brain.provider.calls
+        assert [call["images"] for call in calls] == [1, 3, 2]
+        context = calls[1]["messages"][1].content
+        assert context.count("shows inspect") == 2
+        assert "Image 2 shows inspect (96, 64, 128, 96)" in context
+        assert "Image 3 shows inspect (4, 5, 36, 37)" in context
+        assert "Image 2 shows inspect (96, 64, 128, 96)" in calls[2]["messages"][1].content
+    finally:
+        brain.tasks.close()
+
+
+def test_inspect_keeps_the_same_bounds_on_a_different_frame():
+    brain, _ = guide_brain([])
+    try:
+        first = brain.ring.newest()
+        second = Frame(frame(color="black")[13:], first.width, first.height, first.t)
+        cmd = parse_line("inspect 4 5 10 8")
+        brain._inspect(cmd, first)
+        brain._inspect(cmd, second)
+        assert len(brain.extra_images) == 2
+        assert brain.extra_images[0].jpeg != brain.extra_images[1].jpeg
+    finally:
+        brain.tasks.close()
+
+
+def test_inspect_deduplicates_each_region_on_its_own_source_frame():
+    brain, _ = guide_brain([])
+    try:
+        first = brain.ring.newest()
+        second = Frame(frame(color="black")[13:], first.width, first.height, first.t)
+        a = parse_line("inspect 4 5 10 8")
+        b = parse_line("inspect 40 20 30 22")
+        brain._inspect(a, first)
+        brain._inspect(b, second)
+        brain._inspect(a, second)
+        assert len(brain.extra_images) == 3
+        brain._inspect(a, first)
+        brain._inspect(b, second)
+        assert len(brain.extra_images) == 3
+        old, other, new = brain.extra_images
+        assert old.label == new.label != other.label
+        assert old.jpeg != new.jpeg
+    finally:
+        brain.tasks.close()
 
 
 def test_outside_inspect_does_not_report_an_unrelated_edge_control():
