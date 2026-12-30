@@ -337,6 +337,9 @@ def _ping_specs(cfg: Config) -> list[str]:
 # A ping waits this long for each piece of the reply, not the 60 s read
 # timeout of a real request: a dead or stalled provider should fail doctor fast.
 PING_TIMEOUT_S = 5.0
+# Provider warm-up (starting Codex app-server) gets its own budget so startup
+# latency does not count as a stalled model reply.
+PING_WARM_TIMEOUT_S = 30.0
 
 
 async def _ping(spec: str, cfg: Config) -> tuple[bool, str]:
@@ -345,6 +348,21 @@ async def _ping(spec: str, cfg: Config) -> tuple[bool, str]:
 
     try:
         p = get_provider(spec, cfg)
+        warm_ms: float | None = None
+        warm = getattr(p, "warm", None)
+        if callable(warm):
+            # Codex app-server start-up, sign-in read and thread setup happen
+            # inside warm(); they are not the model's answer and must not eat
+            # the short per-piece ping budget (#3638).
+            warm_t0 = time.perf_counter()
+            try:
+                async with asyncio.timeout(PING_WARM_TIMEOUT_S):
+                    await warm()
+            except Exception:
+                # A real failure is reported by the stream below, as before.
+                pass
+            else:
+                warm_ms = (time.perf_counter() - warm_t0) * 1000
         t0 = time.perf_counter()
         first = None
         text = ""
@@ -377,7 +395,10 @@ async def _ping(spec: str, cfg: Config) -> tuple[bool, str]:
         total = (time.perf_counter() - t0) * 1000
         if not text.strip():
             return False, f"FAIL no text returned within the {budget}-token ping limit"
-        return True, f"ok  first token {first or 0:.0f} ms, total {total:.0f} ms, reply {text.strip()[:20]!r}"
+        timing = f"first token {first or 0:.0f} ms"
+        if warm_ms is not None:
+            timing = f"warm {warm_ms:.0f} ms, {timing}"
+        return True, f"ok  {timing}, total {total:.0f} ms, reply {text.strip()[:20]!r}"
     except Exception as exc:
         # Scrubbed before it is cut (describe_error): a URL token or key in the error never prints.
         return False, f"FAIL {describe_error(exc, 160)}"
