@@ -749,6 +749,21 @@ fn cmd(id: &str, line: &str) -> Value {
     json!({"cmd_id": id, "line": line, "frame_seq": 1, "mode": "drive"})
 }
 
+#[test]
+fn unverified_drive_text_still_asks_and_stale_approval_cannot_post() {
+    let (mut c, mut brain, h) = drive_session();
+    for line in [r#"type "hi""#, r#"type "Notepad""#, "press return", "press space"] {
+        let r = command(&mut brain, &mut c, json!([cmd(line, line)]));
+        assert_eq!(r[0]["error"], "secure_field");
+    }
+    let mut stale = cmd("stale", r#"type "hi""#);
+    stale["frame_seq"] = json!(9000);
+    stale["confirmed"] = json!(true);
+    let r = command(&mut brain, &mut c, json!([stale]));
+    assert_eq!(r[0]["error"], "no_frame_mapping");
+    assert!(h.posted.borrow().is_empty());
+}
+
 /// A monitor that hands out one batch of user events per poll, in order.
 fn monitor(polls: Vec<Vec<UserEvent>>) -> Box<dyn FnMut() -> Vec<UserEvent>> {
     let mut polls = polls.into_iter();

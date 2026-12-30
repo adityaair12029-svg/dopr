@@ -81,6 +81,12 @@ def test_the_probe_texts_cover_both_paths(texts):
     assert sum(1 for t in probe.near_misses() if gate.DENY_TEXT.search(mains_normalize_for_deny(t))) > 500
 
 
+@pytest.mark.parametrize("body", ["plain", "a\0b", r"a\0b", r"a\x00b", r"a\u0000b"])
+def test_cut_modes_preserve_literal_and_escaped_nul_readings(body):
+    text = f"prefix$'{body}'suffix"
+    assert normalize_for_deny(text) == mains_normalize_for_deny(text)
+
+
 @pytest.mark.timeout_s(300)
 def test_normalize_for_deny_reads_every_text_as_mains_seven_readings(texts):
     # Main's seven readings are still read as main joined them: public #3205

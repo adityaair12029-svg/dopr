@@ -118,6 +118,8 @@ def _task_id_start() -> int:
 
 
 class Hub:
+    session_factory = Session
+
     def __init__(self, cfg, owner_token=None):
         self.cfg = cfg
         self.sessions = set()
@@ -165,7 +167,7 @@ class Hub:
             await ws.close(1008, "expected /v1/session")
             return
         # The task path loads once session.created is out (Session.create).
-        s = Session(self.cfg, ws, task_ids=self.task_ids, defer_task_path=True)
+        s = self.session_factory(self.cfg, ws, task_ids=self.task_ids, defer_task_path=True)
         try:
             try:
                 async with asyncio.timeout(10):

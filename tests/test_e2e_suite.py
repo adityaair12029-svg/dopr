@@ -1426,9 +1426,12 @@ def test_open_url_counts_a_redirect_to_another_host_of_the_site(tmp_path):
 
 
 @needs_bash
-def test_open_url_fails_the_step_when_safari_never_shows_the_page(tmp_path):
+def test_open_url_fails_the_step_when_safari_never_shows_the_page(tmp_path, monkeypatch):
     from e2e import vocab
 
+    # Each simulated poll launches several processes under Git Bash. Use
+    # a short fake wait and check every poll, including the final read.
+    monkeypatch.setattr(vocab, "SAFARI_URL_WAIT_S", 2)
     url = "http://127.0.0.1:8080/search.html?q=pancakes"
     cmd = vocab.guest_step({"open_url": {"url": url}})
     # Still the page before (or Safari's error page) at the end of the wait.
@@ -1436,6 +1439,7 @@ def test_open_url_fails_the_step_when_safari_never_shows_the_page(tmp_path):
     r = subprocess.run(["bash", "-c", cmd], env=env, capture_output=True, text=True, timeout=60)
     assert r.returncode != 0
     assert f"Safari did not show {url} in {vocab.SAFARI_URL_WAIT_S} s" in r.stderr
+    assert (tmp_path / "n").read_text().strip() == "5"
     assert vocab.url_needle(url) == "127.0.0.1:8080/search.html?q=pancakes"
 
 

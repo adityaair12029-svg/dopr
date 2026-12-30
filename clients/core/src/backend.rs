@@ -74,6 +74,13 @@ pub enum TypedCheck {
 }
 
 pub trait Input {
+    /// Full-display Drive has no bound accessibility tree. A desktop backend
+    /// may verify a plain field and pin it for the immediately following post.
+    /// Unknown focus always falls back to the ordinary secure-field prompt.
+    fn prepare_plain_text(&mut self, _text: &str) -> bool {
+        false
+    }
+
     /// `input_backend` in session.create.
     fn name(&self) -> &'static str;
     /// The read-back of the text the last `post` typed: `None` when it typed

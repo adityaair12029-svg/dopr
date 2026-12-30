@@ -827,7 +827,15 @@ impl<T: Transport> Client<T> {
         {
             return Err("no_frame_mapping".into());
         }
-        if c.confirmed != Some(true)
+        let plain = c.confirmed != Some(true)
+            && frame_retained
+            && self.cfg.mode == Mode::Drive
+            && self.cfg.drive_consent
+            && target.is_none()
+            && !self.secure_focus
+            && matches!(&line, Line::Type { text } if !text.contains(char::is_control) && self.b.input.prepare_plain_text(text));
+        if !plain
+            && c.confirmed != Some(true)
             && (leaves_field_then_types(&line) || (into_focused_field(&line) && self.types_into_secure()))
         {
             return Err(privacy::SECURE_FIELD.into());

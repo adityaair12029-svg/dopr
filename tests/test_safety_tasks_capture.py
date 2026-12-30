@@ -100,6 +100,14 @@ def test_windows_normalizing_only_adds_denies(monkeypatch):
         assert run(gate.check(parse_line("type " + quote(text)))).action == "deny", text
 
 
+@pytest.mark.parametrize("gap", ["\n" * 100, "\r\n \t" * 100, "\r \n\t\r"])
+def test_windows_blank_lines_keep_the_command_boundary(gap):
+    from freefall.safety.gate import WINDOWS_DENY_COMMAND
+
+    assert WINDOWS_DENY_COMMAND.search(f"echo hello{gap}call del example.txt")
+    assert not WINDOWS_DENY_COMMAND.search(f"echo hello{gap}echo del example.txt")
+
+
 def test_windows_deny_check_stays_fast_at_the_type_cap():
     # Long caret, backtick, quote, backslash and wrapper runs: both Windows
     # scans together stay well under 50 ms at MAX_TYPE_CHARS.

@@ -813,13 +813,13 @@ def test_open_not_found_says_what_to_say_instead_and_still_calls_no_planner(
 
 
 @pytest.fixture
-def mac_home(tmp_path):
+def mac_home(tmp_path, link_directory):
     home = tmp_path / "home"
     for folder in ("Projects", "side projects", "Downloads", "Applications", ".ssh"):
         (home / folder).mkdir(parents=True)
     (home / "notes").write_text("a file, not a folder")
     (tmp_path / "outside").mkdir()
-    (home / "elsewhere").symlink_to(tmp_path / "outside", target_is_directory=True)
+    link_directory(home / "elsewhere", tmp_path / "outside")
     return home
 
 

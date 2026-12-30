@@ -254,21 +254,72 @@ pub fn only_pauses(events: &[PlannedEvent]) -> bool {
     events.iter().all(|e| matches!(e, PlannedEvent::Sleep { .. }))
 }
 
+/// A Start search may span multiple batches and a human confirmation.
+/// Never let a delayed retry or the following Return land in the old app.
+pub fn start_input(events: &[PlannedEvent]) -> bool {
+    events.iter().any(|event| match event {
+        PlannedEvent::Unicode { .. } => true,
+        PlannedEvent::KeyDown { key } => matches!(virtual_key(key), Ok(Vk::Code(0x0D))),
+        _ => false,
+    })
+}
+
+pub fn continues_search(events: &[PlannedEvent]) -> bool {
+    events
+        .iter()
+        .all(|e| matches!(e, PlannedEvent::Unicode { .. } | PlannedEvent::Sleep { .. }))
+}
+
+/// Only words supplied in this run. No digits, punctuation, control keys
+/// or model-generated text. This never overrides a brain-side prompt.
+pub fn task_words(task: &str, text: &str) -> bool {
+    if text.len() > 64 || text.trim().is_empty() || !text.bytes().all(|c| c.is_ascii_alphabetic() || c == b' ') {
+        return false;
+    }
+    let task = task.to_ascii_lowercase();
+    let text = text.to_ascii_lowercase();
+    let boundary = |c: char| !c.is_alphanumeric() && c != '_';
+    task.match_indices(&text).any(|(i, _)| {
+        task[..i].chars().next_back().is_none_or(boundary) && task[i + text.len()..].chars().next().is_none_or(boundary)
+    })
+}
+
+pub fn start_search_target(after_start: bool, image: &str) -> bool {
+    after_start && is_start_image(image)
+}
+
+// Require a local, drive-rooted path. A matching suffix under another
+// directory or a network share is not a system installation.
+fn drive_relative_parts(path: &str) -> Option<Vec<&str>> {
+    let mut parts = path.split(['\\', '/']);
+    let [letter, b':'] = parts.next()?.as_bytes() else {
+        return None;
+    };
+    letter.is_ascii_alphabetic().then(|| parts.collect())
+}
+
+pub fn notepad_image(path: &str) -> bool {
+    let path = path.to_ascii_lowercase();
+    match drive_relative_parts(&path).as_deref() {
+        Some(["windows", "system32", "notepad.exe"]) => true,
+        Some(["program files", "windowsapps", package, "notepad", "notepad.exe"]) => {
+            package.starts_with("microsoft.windowsnotepad_") && package.ends_with("__8wekyb3d8bbwe")
+        }
+        _ => false,
+    }
+}
+
 /// The process image is the Start menu or its search (Windows 11
 /// StartMenuExperienceHost and SearchHost, Windows 10 SearchApp), run from
 /// its package folder under Windows\SystemApps: a program of the same name
 /// anywhere else is not Start.
 pub fn is_start_image(path: &str) -> bool {
-    let parts: Vec<String> = path.split(['\\', '/']).map(str::to_ascii_lowercase).collect();
-    let [.., windows, system_apps, _package, name] = parts.as_slice() else {
-        return false;
-    };
-    windows == "windows"
-        && system_apps == "systemapps"
-        && matches!(
-            name.as_str(),
-            "searchhost.exe" | "searchapp.exe" | "startmenuexperiencehost.exe"
-        )
+    let path = path.to_ascii_lowercase();
+    matches!(
+        drive_relative_parts(&path).as_deref(),
+        Some(["windows", "systemapps", package, "searchhost.exe" | "searchapp.exe" | "startmenuexperiencehost.exe"])
+            if !matches!(*package, "" | "." | "..")
+    )
 }
 
 /// What drive mode checks before each typed character after the first
@@ -1287,6 +1338,103 @@ mod tests {
         } else {
             PlannedEvent::KeyUp { key: k.into() }
         }
+    }
+
+    #[test]
+    fn task_consent_only_covers_short_literal_words() {
+        let task = "Open Notepad and type exactly hi.";
+        for text in ["Notepad", "hi", "open notepad"] {
+            assert!(task_words(task, text));
+        }
+        for text in [
+            "", " ", "pad", "h", "1234", "hi\n", "hi\t", "hidden", "hi.", "a@b", "hi\r",
+        ] {
+            assert!(!task_words(task, text));
+        }
+        assert!(!task_words("a@b", "a@b"));
+        assert!(!task_words("1234", "1234"));
+        assert!(!task_words(&"a".repeat(65), &"a".repeat(65)));
+    }
+
+    #[test]
+    fn verified_typing_accepts_system_notepad_on_other_drives() {
+        assert!(notepad_image(r"D:\Windows\System32\Notepad.exe"));
+    }
+
+    #[test]
+    fn verified_typing_accepts_store_notepad_on_other_drives() {
+        assert!(notepad_image(
+            r"e:\Program Files\WindowsApps\Microsoft.WindowsNotepad_11.1.0.0_x64__8wekyb3d8bbwe\Notepad\Notepad.exe"
+        ));
+    }
+
+    #[test]
+    fn verified_typing_accepts_search_only_after_start_on_other_drives() {
+        let image = r"D:\Windows\SystemApps\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\SearchHost.exe";
+        assert!(!start_search_target(false, image));
+        assert!(start_search_target(true, image));
+        assert!(start_search_target(true, "z:/WINDOWS/SystemApps/Search/SearchApp.exe"));
+    }
+
+    #[test]
+    fn verified_typing_rejects_lookalike_roots() {
+        assert!(!is_start_image(r"D:\Windows\SystemApps\..\SearchHost.exe"));
+        assert!(!is_start_image(r"D:\Windows\SystemApps\\SearchHost.exe"));
+        for root in [r"1:", r"DD:", r"\\server\share", r"D:\Temp", r"D:\..", "", "é:"] {
+            assert!(!notepad_image(&format!(r"{root}\Windows\System32\Notepad.exe")));
+            let image = format!(r"{root}\Windows\SystemApps\Search\SearchHost.exe");
+            assert!(!start_search_target(true, &image));
+            assert!(!is_start_image(&image));
+        }
+        assert!(!notepad_image(
+            r"D:\Program Files\WindowsApps\Microsoft.WindowsNotepad_11.1.0.0_x64__other\Notepad\Notepad.exe"
+        ));
+    }
+
+    #[test]
+    fn only_system_notepad_editors_qualify() {
+        assert!(notepad_image(r"C:\Windows\System32\notepad.exe"));
+        assert!(notepad_image(
+            r"C:\Program Files\WindowsApps\Microsoft.WindowsNotepad_11.1.0.0_x64__8wekyb3d8bbwe\Notepad\Notepad.exe"
+        ));
+        for path in [
+            r"C:\Temp\Notepad.exe",
+            r"C:\Temp\Windows\System32\Notepad.exe",
+            r"C:\Windows\System32\cmd.exe",
+        ] {
+            assert!(!notepad_image(path));
+        }
+    }
+
+    #[test]
+    fn start_search_guards_delayed_text_and_submit_across_waits() {
+        let wait = PlannedEvent::Sleep { ms: 7000 };
+        let text = PlannedEvent::Unicode { text: "Notepad".into() };
+        assert!(continues_search(std::slice::from_ref(&wait)));
+        assert!(!start_input(std::slice::from_ref(&wait)));
+        assert!(start_input(std::slice::from_ref(&text)));
+        assert!(continues_search(&[wait, text]));
+        let submit = [key(true, "return"), key(false, "return")];
+        assert!(start_input(&submit));
+        assert!(!continues_search(&submit));
+        assert!(!continues_search(&[key(true, "escape")]));
+    }
+
+    #[test]
+    fn start_search_refuses_first_character_in_previous_window() {
+        use std::cell::Cell;
+        let front = Cell::new(OLD);
+        let current = || front.get();
+        let shell = |w| w == START_MENU || w == SEARCH;
+        let mut watch = TypingWatch::new(&|| 0, &|_| Ok(()), &current, &shell).after_start_key(&shell);
+        let held = Held::default();
+        assert!(watch.check(&held).unwrap_err().contains("off_target_window"));
+        front.set(START_MENU);
+        watch.check(&held).unwrap();
+        front.set(SEARCH);
+        watch.check(&held).unwrap();
+        front.set(OLD);
+        assert!(watch.check(&held).is_err());
     }
 
     #[test]

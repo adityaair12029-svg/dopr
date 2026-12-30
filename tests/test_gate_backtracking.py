@@ -114,9 +114,9 @@ CASE_S = 10.0
 STALL_S = 120.0
 
 
-def _sweep(say) -> None:
+def _sweep(say, prefixes) -> None:
     say("ready")
-    for prefix in DATA["prefixes"]:
+    for prefix in prefixes:
         for unit in DATA["units"]:
             for name, check in CHECKS.items():
                 label = f"{name} {prefix!a} + {unit!a}"
@@ -145,12 +145,14 @@ def _sweep(say) -> None:
     say("done")
 
 
-# The sweep takes about 2 minutes on a fast machine and limits each case
-# itself (CASE_S, STALL_S above), so the run's 2 minute limit does not fit it.
+# Give each prefix its own child and watchdog. On slower Windows hosts the
+# combined sweep can outlast the watchdog even while every case is progressing.
+# Index the fixture so no shell characters travel on the child command line.
+@pytest.mark.parametrize("prefix_index", range(len(DATA["prefixes"])), ids=ascii)
 @pytest.mark.timeout_s(900)
-def test_every_deny_pattern_stays_linear_on_adversarial_repeats():
+def test_every_deny_pattern_stays_linear_on_adversarial_repeats(prefix_index):
     child = subprocess.Popen(
-        [sys.executable, __file__],
+        [sys.executable, __file__, str(prefix_index)],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -207,4 +209,7 @@ def test_the_growth_check_still_catches_a_quadratic_search():
 
 
 if __name__ == "__main__":
-    _sweep(lambda line: print(line, flush=True))
+    prefixes = DATA["prefixes"]
+    if len(sys.argv) > 1:
+        prefixes = [prefixes[int(sys.argv[1])]]
+    _sweep(lambda line: print(line, flush=True), prefixes)

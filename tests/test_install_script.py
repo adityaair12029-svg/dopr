@@ -270,7 +270,7 @@ def test_linux_bad_hash_installs_nothing(tmp_path, linux_release):
 
 
 @pytest.mark.parametrize("symlink", [False, True])
-def test_linux_refuses_an_install_target_that_is_a_directory(tmp_path, linux_release, symlink):
+def test_linux_refuses_an_install_target_that_is_a_directory(tmp_path, linux_release, symlink, link_directory):
     write_sums(linux_release, {APPIMAGE: sha256(linux_release / APPIMAGE)})
     dest = tmp_path / "bin"
     dest.mkdir()
@@ -278,7 +278,7 @@ def test_linux_refuses_an_install_target_that_is_a_directory(tmp_path, linux_rel
     if symlink:
         path = tmp_path / "existing"
         path.mkdir()
-        existing.symlink_to(path, target_is_directory=True)
+        link_directory(existing, path)
     else:
         existing.mkdir()
     marker = existing / "keep"

@@ -3,7 +3,7 @@ name = "freefall-linux"
 description = "Freefall client for Linux (X11 and Wayland)"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+rust-version = "1.87" # Minimum for zbus 5.19.1.
 license.workspace = true
 publish.workspace = true
 

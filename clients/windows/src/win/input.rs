@@ -56,13 +56,14 @@ const START_KEY_FRESH: Duration = Duration::from_secs(5);
 /// background typing (public #1155).
 #[derive(Default)]
 pub struct WinInput {
+    task: Option<String>,
+    plain_focus: Option<(isize, isize, u64)>,
     held: Held,
     /// The layout the keys in `held` went down with (public #1561).
     held_layout: keys::HeldLayout<HKL>,
     uia: Option<IUIAutomation>,
     last_clicked: Option<(TargetBinding, isize)>,
-    /// When the last drive batch was a Start-key line (`keys::is_start_key`);
-    /// any later batch that is not only pauses clears it.
+    /// Start search remains guarded through waits and text until submission.
     start_key_at: Option<Instant>,
     /// The read-back of the text the last post typed (`Input::take_typed_check`).
     typed_check: Option<TypedCheck>,
@@ -477,6 +478,46 @@ fn post(h: HWND, msg: u32, wparam: usize, lparam: isize) -> Result<(), String> {
 }
 
 impl WinInput {
+    pub(super) fn for_task(task: Option<&str>) -> Self {
+        Self {
+            task: task.map(str::to_owned),
+            ..Self::default()
+        }
+    }
+
+    // Inspect focus metadata only. Never read a field's text or selection.
+    fn plain_focus_now(&mut self) -> Option<(isize, isize, u64)> {
+        let count = monitor::user_input_count();
+        let (front, focus) = foreground_focus()?;
+        let pid = probe::pid_of(front);
+        if pid == 0 || probe::pid_of(focus) != pid || is_password_style(focus) {
+            return None;
+        }
+        let image = probe::image_path(pid)?;
+        let search = keys::start_search_target(self.start_key_at.is_some(), &image);
+        if !search
+            && !(keys::notepad_image(&image)
+                && class_name(front) == "Notepad"
+                && matches!(class_name(focus).as_str(), "RichEditD2DPT" | "Edit"))
+        {
+            return None;
+        }
+        let uia = self.uia()?;
+        // SAFETY: the focused element is queried only for its role, owner
+        // and password flags. An unavailable property leaves the prompt on.
+        unsafe {
+            let el = uia.GetFocusedElement().ok()?;
+            if el.CurrentProcessId().ok()? as u32 != pid
+                || !el.CurrentHasKeyboardFocus().ok()?.as_bool()
+                || !background::reads_back_control(el.CurrentControlType().ok()?.0)
+                || is_password_or_under(uia, &el, pid)
+            {
+                return None;
+            }
+        }
+        Some((front.0 as isize, focus.0 as isize, count))
+    }
+
     fn uia(&mut self) -> Option<&IUIAutomation> {
         if self.uia.is_none() {
             // SAFETY: COM (MTA) is initialized by win::init. Without UIA the
@@ -809,6 +850,23 @@ fn screen_and_layout() -> (keys::VirtualScreen, HKL) {
     }
 }
 
+fn foreground_focus() -> Option<(HWND, HWND)> {
+    // SAFETY: read-only snapshots. Missing focus is never a match.
+    unsafe {
+        let front = GetForegroundWindow();
+        let thread = GetWindowThreadProcessId(front, None);
+        if thread == 0 {
+            return None;
+        }
+        let mut gui = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        GetGUIThreadInfo(thread, &mut gui).ok()?;
+        (gui.hwndActive == front && !gui.hwndFocus.0.is_null()).then_some((front, gui.hwndFocus))
+    }
+}
+
 fn layout_fn(layout: HKL) -> impl Fn(char) -> Option<i16> {
     move |c| {
         let mut units = [0u16; 2];
@@ -819,12 +877,11 @@ fn layout_fn(layout: HKL) -> impl Fn(char) -> Option<i16> {
 
 impl WinInput {
     fn drive(&mut self, events: &[PlannedEvent], target: Option<TargetBinding>) -> Result<&'static str, String> {
-        // Only the batch right after a Start-key line (a `wait` between them
-        // aside) may see Start come forward while it types (public #3045).
+        let plain = self.plain_focus.take();
+        // Expiry removes the allowance for a mid-line window transition.
+        // It must never turn a delayed search into unrestricted typing.
         let after_start = self.start_key_at.is_some_and(|t| t.elapsed() <= START_KEY_FRESH);
-        if !keys::only_pauses(events) {
-            self.start_key_at = None;
-        }
+        let search = self.start_key_at.is_some() && keys::start_input(events);
         // SAFETY: GetAsyncKeyState only reads key state.
         keys::modifier_guard(
             &|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0,
@@ -869,12 +926,23 @@ impl WinInput {
             |held: &Held| keys::modifier_guard(&|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0, &keys::held_vks(held));
         // SAFETY: a plain read.
         let front = || unsafe { GetForegroundWindow() }.0 as isize;
-        let on_target = |w: isize| target.is_none_or(|t| owned_by(HWND(w as *mut _), t));
         let is_start =
             |w: isize| probe::image_path(probe::pid_of(probe::hwnd(w))).is_some_and(|p| keys::is_start_image(&p));
+        let on_target = |w: isize| {
+            target.is_none_or(|t| owned_by(HWND(w as *mut _), t))
+                && (!search || is_start(w))
+                && plain.is_none_or(|(window, field, count)| {
+                    w == window
+                        && user_input() == count
+                        && foreground_focus().is_some_and(|(f, h)| f.0 as isize == window && h.0 as isize == field)
+                })
+        };
         let mut watch = keys::TypingWatch::new(&user_input, &modifiers, &front, &on_target);
-        if after_start {
+        if search && after_start {
             watch = watch.after_start_key(&is_start);
+        }
+        if search || plain.is_some() {
+            watch.check(&self.held)?;
         }
         let driven = keys::drive(
             events,
@@ -892,12 +960,23 @@ impl WinInput {
         driven?;
         if keys::is_start_key(events) {
             self.start_key_at = Some(Instant::now());
+        } else if !keys::continues_search(events) {
+            self.start_key_at = None;
         }
         Ok("hid-events")
     }
 }
 
 impl Input for WinInput {
+    fn prepare_plain_text(&mut self, text: &str) -> bool {
+        self.plain_focus = None;
+        if !self.held.is_empty() || !self.task.as_ref().is_some_and(|task| keys::task_words(task, text)) {
+            return false;
+        }
+        self.plain_focus = self.plain_focus_now();
+        self.plain_focus.is_some()
+    }
+
     fn name(&self) -> &'static str {
         "win32"
     }

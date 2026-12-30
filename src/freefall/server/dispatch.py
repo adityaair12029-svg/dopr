@@ -44,6 +44,7 @@ from ..commands import (
 )
 from ..config import split_spec
 from ..open_links import SCHEME, planner_link
+from ..decide.local import LocalDecider
 from ..elements import _clean_text
 from ..redact import redact
 from ..typed_text import scrub as scrub_typed
@@ -233,6 +234,32 @@ class WireGate(SafetyGate):
 
     def mouse_held(self, held=()):
         return super().mouse_held(set(held) | self.reported_held())
+
+    async def _checked(
+        self, cmd, v, frame, context, under, targets, held, allow_fast, app, screen=(), focus=(), *, stale=False
+    ):
+        # The local keyword checker reads the whole task for untargeted
+        # commands. "Send an email" should not make opening Start a send.
+        # Match only keys::is_start_key on Windows. Still score the actual
+        # shortcut and preserve every rule, floor and ordered input check.
+        if (
+            v is None
+            and allow_fast
+            and not stale
+            and self.fast_path
+            and self.live
+            and self.confirmations
+            and self.platform == "windows"
+            and cmd.verb == "press"
+            and cmd.args["keys"] in (["cmd"], ["cmd", "s"], ["control", "escape"])
+            and not (held or self.held or self.reported_held() or under or targets or focus)
+            and type(self.decider) is LocalDecider
+            and getattr(self.s, "drive_navigation", False) is True
+        ):
+            context = ""
+        return await super()._checked(
+            cmd, v, frame, context, under, targets, held, allow_fast, app, screen, focus, stale=stale
+        )
 
     asked_cmd = None  # the last command the user was asked about
 
