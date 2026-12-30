@@ -13,8 +13,8 @@ import Testing
 
     func keys(_ accounts: String...) -> (String) -> Bool { { accounts.contains($0) } }
 
-    func pick(_ k: (String) -> Bool, _ c: ChatGPTPlan.SignIn = .signedOut, _ o: [String] = []) -> String {
-        let p = ModelChoice.firstWorking(keySaved: k, chatgpt: c, ollamaModels: o, picks: picks)
+    func pick(_ k: (String) -> Bool, _ c: ChatGPTPlan.SignIn = .signedOut, _ o: [String] = [], agy: Bool = false) -> String {
+        let p = ModelChoice.firstWorking(keySaved: k, chatgpt: c, ollamaModels: o, antigravity: agy, picks: picks)
         return BrainLaunch.spec(provider: p.provider, model: p.model)
     }
 
@@ -56,6 +56,18 @@ import Testing
                 "Codex on an API key is not the ChatGPT plan")
         #expect(pick(keys(), .missing, ["llama3:8b"]) == "fake:demo", "a text-only model cannot see the screen")
         #expect(pick(keys(), .unchecked) == "fake:demo")
+    }
+
+    @Test func aSignedInAntigravityReplacesOnlyTheDemo() {
+        #expect(pick(keys(), agy: true) == "agy:low")
+        #expect(pick(keys(), .signedOut, ["llama3:8b"], agy: true) == "agy:low")
+        #expect(pick(keys("GEMINI_API_KEY"), agy: true) == "agy:low")
+        // Anything that worked before still wins, a model on this Mac included.
+        #expect(pick(keys("OPENAI_API_KEY"), agy: true) == "openai:gpt-6.1-terra")
+        #expect(pick(keys("ANTHROPIC_API_KEY"), agy: true) == "anthropic:claude-haiku-5-5")
+        #expect(pick(keys(), .chatgpt, agy: true) == "chatgpt:default")
+        #expect(pick(keys(), .signedOut, ["qwen3-vl:4b-instruct"], agy: true) == "ollama:qwen3-vl:4b-instruct")
+        #expect(Disclosure.recipients(provider: "Antigravity", liveProvider: nil, openAIKey: false) == ["Google"])
     }
 
     @Test func withoutAPicksFileTheStaticDefaultsHold() {
@@ -122,5 +134,6 @@ import Testing
         #expect(ModelChoice.mayImprove(provider: "Anthropic", picks: picks))
         #expect(ModelChoice.mayImprove(provider: "Local", picks: picks))
         #expect(ModelChoice.mayImprove(provider: "Demo", picks: picks))
+        #expect(ModelChoice.mayImprove(provider: "Antigravity", picks: picks))
     }
 }

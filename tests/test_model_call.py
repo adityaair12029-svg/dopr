@@ -178,6 +178,7 @@ def timing(**kw):
         ("lmstudio:qwen2.5-vl-7b", None, 0.0, "local"),
         ("fake:scripted", None, 0.0, "fake"),
         ("chatgpt:default", None, None, "plan"),
+        ("agy:low", None, None, "plan"),
         ("anthropic:claude-sonnet-5-6", None, None, "unknown"),  # never a guess
         ("openai:gpt-5.5", -1, None, "unknown"),
     ],

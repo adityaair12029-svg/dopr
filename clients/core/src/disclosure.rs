@@ -34,7 +34,7 @@ fn company(vendor: &str) -> Option<&'static str> {
         "openai" | "openai-responses" | "openai-realtime" | "realtime" | "openai-decisions" | "decisions"
         | "chatgpt" | "codex" => "OpenAI",
         "anthropic" | "claude" => "Anthropic",
-        "gemini" | "google" | "gemini-live" | "gemini-computer-use" => "Google",
+        "gemini" | "google" | "gemini-live" | "gemini-computer-use" | "agy" | "antigravity" => "Google",
         "deepseek" => "DeepSeek",
         "dashscope" | "qwen" | "qwen-omni" => "Alibaba Cloud",
         "vercel" => "Vercel",
@@ -376,6 +376,8 @@ mod tests {
         );
         assert_eq!(recipient("jev", &none).as_deref(), Some("TypeSafe"));
         assert_eq!(recipient("groq:whisper-large-v3", &none).as_deref(), Some("Groq"));
+        assert_eq!(recipient("agy:low", &none).as_deref(), Some("Google"));
+        assert_eq!(recipient("antigravity:", &none).as_deref(), Some("Google"));
         assert_eq!(recipient("whisper-local", &none), None);
         for local in ["parakeet:v3", "canary:180m-flash", "whisper:small", "off"] {
             assert_eq!(recipient(local, &none), None, "{local}");

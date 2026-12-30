@@ -94,6 +94,21 @@ def test_then_the_chatgpt_plan_other_keys_local_and_the_demo():
     assert first_model.pick(keys(), lambda: False, lambda: []) == "fake:demo"
 
 
+def test_a_signed_in_antigravity_replaces_only_the_demo():
+    def yes():
+        return True
+
+    assert first_model.pick(keys(), lambda: False, lambda: ["llama3:8b"], yes) == "agy:low"
+    assert first_model.pick(keys("gemini"), lambda: False, lambda: [], yes) == "agy:low"
+    # Anything that worked before still wins, and agy is then not even asked.
+    assert first_model.pick(keys("openai"), never, never, never) == "openai:gpt-6.1-terra"
+    assert first_model.pick(keys(), lambda: True, never, never) == "chatgpt:default"
+    assert first_model.pick(keys("anthropic"), lambda: False, never, never) == "anthropic:claude-haiku-5-5"
+    local = first_model.pick(keys(), lambda: False, lambda: ["qwen3-vl:4b-instruct"], never)
+    assert local == "ollama:qwen3-vl:4b-instruct", "a model on this computer is never swapped for a hosted one"
+    assert first_model.pick(keys(), lambda: False, lambda: [], lambda: False) == "fake:demo"
+
+
 def test_a_pick_below_full_safety_falls_back_to_the_static_default():
     data = {
         "models": [row("openrouter", "x/risky", 95, 80, 0.0001)],

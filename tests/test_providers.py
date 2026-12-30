@@ -792,3 +792,10 @@ def test_openai_compatible_stream_error_redacts_secret(mock, monkeypatch, error)
         collect(provider, images=())
     assert secret not in str(exc.value)
     assert str(exc.value).startswith("openrouter error: ")
+
+
+def test_agy_plans_with_no_key_and_no_model():
+    # agy: uses the signed-in Antigravity CLI: no API key, and the part after
+    # the colon is a thinking level, not a model.
+    assert get_provider("agy:", Config()).name == "agy:low"
+    assert get_provider("antigravity:high", Config()).name == "agy:high"

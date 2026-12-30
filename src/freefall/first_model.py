@@ -23,10 +23,12 @@ step:
    Lite did, so a Gemini key alone never makes it the default).
 4. Ollama on this computer, when a vision model is already pulled (not a
    `:cloud` or `-cloud` tag, which runs on Ollama's servers).
-5. The Demo model (`fake:demo`): no key, no network, dry run only.
+5. The Antigravity plan, when agy is signed in. Last, so it only ever takes
+   the Demo model's place.
+6. The Demo model (`fake:demo`): no key, no network, dry run only.
 
-The slow checks (the Codex status command, Ollama's list) run only when no
-key decides it.
+The slow checks (the Codex and agy status commands, Ollama's list) run only
+when no key decides it.
 """
 
 from __future__ import annotations
@@ -37,6 +39,7 @@ from importlib import resources
 from typing import Callable
 
 CHATGPT_SPEC = "chatgpt:default"
+ANTIGRAVITY_SPEC = "agy:low"
 DEMO_SPEC = "fake:demo"
 LOCAL_DEFAULT = "qwen3-vl:4b-instruct"
 
@@ -148,9 +151,10 @@ def pick(
     has_key: Callable[[str], bool],
     chatgpt_signed_in: Callable[[], bool],
     ollama_models: Callable[[], list[str]],
+    antigravity_signed_in: Callable[[], bool] = lambda: False,
     data: dict | None = None,
 ) -> str:
-    """The spec to use. The two slow checks are called only when needed."""
+    """The spec to use. The slow checks are called only when needed."""
     measured = measured_safe_order(data)
     for vendor in measured:
         if has_key(vendor):
@@ -163,4 +167,6 @@ def pick(
             return f"{vendor}:{model}"
     if vision := vision_model(ollama_models()):
         return f"ollama:{vision}"
+    if antigravity_signed_in():
+        return ANTIGRAVITY_SPEC
     return DEMO_SPEC

@@ -14,6 +14,7 @@ private func freshState(suite: String = "ai.freefall.app.first-model-tests") -> 
     s.keyIsSaved = { _ in false }
     s.checkCodexSignIn = { done in done() }  // no `codex` process in tests
     s.listOllamaModels = { done in done([]) }  // no network in tests
+    s.checkAntigravitySignIn = { done in done(false) }  // no `agy` process in tests
     s.applyBrainSettings = {}
     return (s, store)
 }
@@ -53,6 +54,43 @@ private func freshState(suite: String = "ai.freefall.app.first-model-tests") -> 
     while !finished, Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
     #expect(s.provider == "Local")
     #expect(s.model == "qwen2.5vl:7b")
+}
+
+/// Signed in to Antigravity and nothing else set up: no Demo, no key to
+/// paste. Google is still named, and accepted, before anything is sent.
+@MainActor @Test func aSignedInAntigravityIsUsedWhenNothingElseWorks() {
+    let (s, _) = freshState()
+    s.consent = Disclosure.Consent(accepted: Set(s.recipients(includeLive: false)))  // consent given for Demo
+    s.checkAntigravitySignIn = { done in done(true) }
+    var finished = false
+    s.pickFirstModel { finished = true }
+    #expect(finished)
+    #expect(s.provider == "Antigravity" && s.providerSpec == "agy:low")
+    #expect(s.providerPickedForMe, "still the app's pick, not the user's")
+    #expect(!s.disclosureAccepted, "Google was never shown in the disclosure")
+    s.showDisclosure = {}
+    s.connect()
+    #expect(s.session == nil)
+    #expect(s.disclosureText.contains("Google"))
+}
+
+@MainActor @Test func aSavedKeyBeatsASignedInAntigravity() {
+    let (s, _) = freshState()
+    s.keyIsSaved = { $0 == "OPENROUTER_API_KEY" }
+    s.checkAntigravitySignIn = { done in done(true) }
+    var finished = false
+    s.pickFirstModel { finished = true }
+    #expect(finished && s.provider == "OpenRouter")
+}
+
+@MainActor @Test func aModelChosenWhileAntigravityIsAskedIsKept() {
+    let (s, _) = freshState()
+    s.checkAntigravitySignIn = { [unowned s] done in
+        s.chooseModel("Anthropic")
+        done(true)
+    }
+    s.pickFirstModel {}
+    #expect(s.provider == "Anthropic")
 }
 
 @MainActor @Test func aProviderTheUserChoseIsNeverReplaced() {
@@ -163,6 +201,7 @@ private func freshState(suite: String = "ai.freefall.app.first-model-tests") -> 
     s.keyIsSaved = { _ in false }
     s.checkCodexSignIn = { done in done() }
     s.listOllamaModels = { done in done([]) }
+    s.checkAntigravitySignIn = { done in done(false) }
     s.applyBrainSettings = {}
     return s
 }

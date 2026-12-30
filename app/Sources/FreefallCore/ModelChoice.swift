@@ -100,11 +100,14 @@ public enum ModelChoice {
     ///    model failed a safety check in the benchmark (a Gemini key alone
     ///    never makes Gemini 3.1 Flash Lite the default).
     /// 4. Local (Ollama), when a vision model is already pulled.
-    /// 5. The Demo model: no key, no network, dry run only.
+    /// 5. The Antigravity plan, when agy is signed in. Last, so it only ever
+    ///    takes the Demo model's place.
+    /// 6. The Demo model: no key, no network, dry run only.
     /// The disclosure names the chosen provider's company before anything is
     /// sent (AppState.connect waits for that consent).
     public static func firstWorking(keySaved: (String) -> Bool, chatgpt: ChatGPTPlan.SignIn,
-                                    ollamaModels: [String], picks: ModelPicks = .shared) -> (provider: String, model: String) {
+                                    ollamaModels: [String], antigravity: Bool = false,
+                                    picks: ModelPicks = .shared) -> (provider: String, model: String) {
         let keyed = keyedProviders
         let measured = picks.measuredSafeOrder(vendors: keyed.map(\.vendor))
         for vendor in measured {
@@ -118,11 +121,12 @@ public enum ModelChoice {
             if let account = p.keyAccount, keySaved(account), !picks.unsafe(model) { return (p.name, model) }
         }
         if let vision = visionModel(ollamaModels) { return ("Local", vision) }
+        if antigravity { return ("Antigravity", BrainLaunch.provider(named: "Antigravity").defaultModel) }
         return ("Demo", BrainLaunch.provider(named: "Demo").defaultModel)
     }
 
     /// Whether `firstWorking` could still find a better model once the slow
-    /// checks (Codex sign-in, Ollama's list) answer: anything below the ChatGPT plan.
+    /// checks (Codex and agy sign-in, Ollama's list) answer: anything below the ChatGPT plan.
     public static func mayImprove(provider name: String, picks: ModelPicks = .shared) -> Bool {
         let vendor = BrainLaunch.provider(named: name).vendor
         if name == ChatGPTPlan.providerName { return false }

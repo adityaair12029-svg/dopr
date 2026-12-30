@@ -529,6 +529,8 @@ final class AppState: ObservableObject {
     lazy var checkCodexSignIn: (@escaping () -> Void) -> Void = { [unowned self] done in
         self.checkChatGPTPlan(then: done)
     }
+    /// `agy login --status`; replaced in tests (no process runs).
+    var checkAntigravitySignIn: (@escaping (Bool) -> Void) -> Void = { AppState.antigravitySignedIn(done: $0) }
     /// "Sign in with ChatGPT": where `codex login` stands.
     @Published var chatgptSigningIn: ChatGPTPlan.SignInProgress = .idle
     var cancelChatGPTSignIn: (() -> Void)?

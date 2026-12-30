@@ -13,7 +13,8 @@ from pathlib import Path
 import pytest
 
 from freefall import accounts
-from freefall.cli import agent_accounts_check
+from freefall.cli import agent_accounts_check, antigravity_fix
+from freefall.config import Config
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="shell-script fakes and POSIX ownership checks")
 
@@ -137,3 +138,58 @@ def test_doctor_lines_come_from_detect_only():
     assert lines[0] == "ChatGPT (codex): signed in; use provider chatgpt: (no API key)"
     assert lines[1] == "Claude (claude): not found"
     assert lines[2] == "Antigravity (agy): not found"
+
+
+# ------------------------------------------------------------ doctor and the Antigravity plan
+
+
+def agy_lines(state):
+    return accounts.summary({"antigravity": state})
+
+
+@pytest.mark.parametrize("spec", ["agy:", "antigravity:high"])
+def test_doctor_says_how_to_fix_a_selected_antigravity(spec):
+    cfg = Config(provider=spec)
+    assert antigravity_fix(cfg, agy_lines(accounts.SIGNED_IN)) is None
+    assert "Install agy" in antigravity_fix(cfg, agy_lines(accounts.MISSING))
+    for state, words in ((accounts.SIGNED_OUT, "not signed in"), (accounts.TIMED_OUT, "no answer")):
+        fix = antigravity_fix(cfg, agy_lines(state))
+        assert words in fix and "agy login" in fix
+
+
+def test_doctor_is_quiet_about_antigravity_when_another_model_is_selected():
+    for state in (accounts.SIGNED_IN, accounts.SIGNED_OUT, accounts.MISSING, accounts.TIMED_OUT):
+        assert antigravity_fix(Config(provider="openai:gpt-6.1-terra"), agy_lines(state)) is None
+    assert antigravity_fix(Config(provider="agy:"), []) is None, "no answer from the check: say nothing"
+
+
+@pytest.mark.parametrize(
+    "state, ready", [(accounts.SIGNED_IN, True), (accounts.SIGNED_OUT, False), (accounts.MISSING, False)]
+)
+def test_doctor_counts_a_signed_in_antigravity_as_a_model(monkeypatch, capsys, tmp_path, state, ready):
+    from freefall import cli
+
+    async def no_servers(cfg):
+        return []
+
+    monkeypatch.setattr(cli, "agent_accounts_check", lambda: agy_lines(state))
+    monkeypatch.setattr(cli, "chatgpt_plan_check", lambda cfg: ("Codex CLI not found", None))
+    monkeypatch.setattr(cli, "_local_servers", no_servers)
+    monkeypatch.setattr(cli, "_perm_checks", lambda: [])
+    monkeypatch.setattr(cli, "app_selection", lambda: (None, None))
+    monkeypatch.setattr(cli, "pointer_check", lambda cfg: ("ok", None))
+    monkeypatch.setattr(Config, "api_key", lambda self, vendor: None)
+    toml = tmp_path / "freefall.toml"
+    toml.write_text('provider = "agy:"\ndecider = "local"\n')
+    cli.main(["doctor", "--config", str(toml)])
+    out = " ".join(capsys.readouterr().out.split())
+    assert ("No model is reachable" not in out) is ready
+    assert ("could not see a sign-in" in out or "could not find a trusted" in out) is not ready
+
+
+def test_doctor_offers_a_signed_in_plan_when_the_selected_model_has_no_key():
+    from freefall.cli import doctor_fixes
+
+    cfg = Config(provider="openrouter:openai/gpt-6.1-terra")
+    fixes = " ".join(doctor_fixes([], set(), {"agy"}, cfg, "Terminal"))
+    assert "--provider agy:" in fixes and "No model is reachable" not in fixes

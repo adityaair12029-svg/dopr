@@ -136,6 +136,8 @@ def _key_vendor(spec: str) -> str | None:
         "whisper-local",
         "chatgpt",
         "codex",
+        "agy",
+        "antigravity",
         "parakeet",
         "canary",
         "whisper",
@@ -709,6 +711,7 @@ def _model_fixes(
             "No model is reachable: no API key in the environment and no local server running. Pick one: "
             "export OPENROUTER_API_KEY=... (one key, many models), start Ollama (ollama serve), or "
             "use your ChatGPT plan: install the Codex CLI, run codex login, then --provider chatgpt:. "
+            "Or your Antigravity plan: install agy, run agy login, then --provider agy:. "
             "Using the app instead? Paste the key in Freefall.app > Settings > Models; the app hands it "
             "only to the brain it starts, not to this terminal. To try it with no model at all: "
             "freefall run --provider fake:demo --text hi"
@@ -720,6 +723,8 @@ def _model_fixes(
         env = KEY_ENV_FOR.get(key_vendor, f"the {key_vendor} key")
         alt = next((DEFAULT_PING_MODELS[v] for v in DEFAULT_PING_MODELS if v in key_vendors), None)
         hint = f", or use a model you have a key for: --provider {alt}" if alt else ""
+        if not alt and "agy" in local_up:
+            hint = ", or use your Antigravity plan, which needs no key: --provider agy:"
         fix = f"The configured model {cfg.provider} needs {env}, which is not set. Set {env} in your environment{hint}."
         app_name = app[0]
         if app_name and APP_PROVIDERS.get(app_name.lower()) != key_vendor:
@@ -947,6 +952,22 @@ def chatgpt_plan_check(cfg: Config, find=None, status=None, refusals=None, env=N
     return line, fix
 
 
+def antigravity_fix(cfg: Config, account_lines: list[str]) -> str | None:
+    """What to do when the Antigravity plan is selected but agy is missing or
+    not signed in, read from agent_accounts_check's lines."""
+    from .providers import agy
+
+    state = next((s.removeprefix(AGY_LINE) for s in account_lines if s.startswith(AGY_LINE)), "")
+    if split_spec(cfg.provider)[0] not in ("agy", "antigravity") or not state or state.startswith("signed in"):
+        return None
+    if state == "not found":
+        return agy.INSTALL_HINT
+    return f"The Antigravity plan is selected, but Freefall could not see a sign-in (agy: {state}). {agy.SIGN_IN_HINT}"
+
+
+AGY_LINE = "Antigravity (agy): "  # accounts.summary
+
+
 def agent_accounts_check(detect=None) -> list[str]:
     """`codex login status`, `claude auth status` and `agy login --status`, at
     once, each with a deadline; categories only, no credential file opened."""
@@ -1047,12 +1068,15 @@ def cmd_doctor(args) -> int:
     plan_line, plan_fix = chatgpt_plan_check(cfg)
     print_report(f"ChatGPT plan: {plan_line}", rest="  ")
     print_report(f"Agent CLIs signed in on {THIS_COMPUTER} (their own status command only):")
-    for line in agent_accounts_check():
+    account_lines = agent_accounts_check()
+    for line in account_lines:
         print_report(line, first="  ", rest="    ")
     keys = {v for v in KEY_ENV_FOR if cfg.api_key(v)}
     up = _local_up(local)
     if "signed in with ChatGPT" in plan_line:
         up.add("chatgpt")  # the user's ChatGPT plan is a usable model with no key
+    if any(line.startswith(AGY_LINE + "signed in") for line in account_lines):
+        up.add("agy")  # so is their Antigravity plan
     fixes = app_fixes + doctor_fixes(perms, keys, up, cfg, _host_app(), selection, app_installed=has_app)
     if has_app:
         # Not fixes: turning these on helps only `freefall run` in this terminal, never Freefall.app.
@@ -1071,6 +1095,8 @@ def cmd_doctor(args) -> int:
         fixes.append(voice_fix)
     if plan_fix:
         fixes.append(plan_fix)
+    if agy_fix := antigravity_fix(cfg, account_lines):
+        fixes.append(agy_fix)
     for note in doctor_notes(cfg):
         print()
         print_report(f"Note: {note}", rest="  ")
