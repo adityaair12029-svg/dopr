@@ -3010,6 +3010,7 @@ class Brain:
         self._clicked_full_field = False
         self._click_type_noted = False
         self._prev_actions: list[str] = []
+        self._last_insert: str | None = None
         self._repeat_streak = 0
         # Where the last line that was sent left the pointer: a `hold mouse`
         # presses there (public #3577). A planned move can be skipped (past
@@ -7585,6 +7586,24 @@ class Brain:
     ) -> None:
         """Gate and run one line. `plan` is the `_plan(cmd)` the caller made
         for `assessment`; a fast line checked again gets the same keywords."""
+        # A multiline insert can extend below the viewport. If the next
+        # turn starts with the same text, do not append a second copy.
+        if (
+            cmd.verb == "type"
+            and not self._turn_actions
+            and self._last_insert is not None
+            and cmd.args["text"] == self._last_insert
+            and not self._stopping()
+        ):
+            self._not_run(cmd)
+            if assessment is not None:
+                assessment.cancel()
+            await self.gate.finalize(cmd, Verdict("deny", "repeated multiline insert"))
+            timing.dispatched_t = self.clock.now()
+            timing.extra.update(verdict="deny", repeat_skipped=True)
+            self.confirmed.append("type [redacted] (skipped: multiline text already inserted)")
+            self._finish_timing(timing)
+            return
         if self._stopping():
             self._not_run(cmd)
             self.confirmed.append(f"{cmd.as_written} (skipped: interrupted)")
@@ -8398,6 +8417,9 @@ class Brain:
             # The no-change check is for the last line that succeeded (#263):
             # its post time, seq and change count always describe that line.
             self._last_dispatch_t = timing.dispatched_t
+            self._last_insert = None
+            if cmd.verb == "type" and res.error is None and not self.cfg.dry_run and "\n" in cmd.args["text"]:
+                self._last_insert = cmd.args["text"]
             self._last_dispatch_client_t = res.posted_client_t
             returned = cmd.verb == "press" and RETURN_KEYS & {str(k).lower() for k in cmd.args.get("keys", ())}
             self._return_t = timing.dispatched_t if returned and res.error is None else None
@@ -12334,6 +12356,7 @@ class Brain:
         )
 
     async def _run(self, task: str) -> RunResult:
+        self._last_insert = None
         self.task = task
         self._clear_ax_anchor()
         self._input_seq = self._input_client_t = None

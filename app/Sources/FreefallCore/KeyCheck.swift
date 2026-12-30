@@ -43,6 +43,30 @@ public enum KeyCheck {
         let base: String
         let path: String
         let headers: (String) -> [String: String]
+        /// The key goes only to this host (https, default port), never to a
+        /// custom base URL: the brain refuses any other host for this vendor
+        /// (src/freefall/providers/aimlapi.py).
+        var keyHost: String? = nil
+    }
+
+    /// Hosts that get their key and nothing else (no gateway, no redirect elsewhere).
+    static let keyHosts: Set<String> = ["api.aimlapi.com"]
+
+    /// https on exactly `host`, default port, no credentials: the same rule as
+    /// `is_aimlapi_host` in src/freefall/providers/aimlapi.py.
+    static func isOfficial(_ url: URL?, host: String) -> Bool {
+        guard let url, let c = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              c.scheme?.lowercased() == "https", c.host?.lowercased() == host,
+              c.user == nil, c.password == nil, c.port == nil || c.port == 443 else { return false }
+        return true
+    }
+
+    /// May the key check follow this redirect? Never away from a host that
+    /// takes its key only itself (the brain does not follow redirects there
+    /// either); other checks keep URLSession's default.
+    public static func redirectAllowed(from original: URLRequest, to next: URLRequest) -> Bool {
+        guard let host = original.url?.host?.lowercased(), keyHosts.contains(host) else { return true }
+        return isOfficial(next.url, host: host)
     }
 
     static func route(_ provider: String) -> Route? {
@@ -57,6 +81,10 @@ public enum KeyCheck {
                          headers: { ["x-goog-api-key": $0] })
         case "OpenRouter": return Route(vendor: "openrouter", base: "https://openrouter.ai/api/v1", path: "/key", headers: bearer)
         case "DeepSeek": return Route(vendor: "deepseek", base: "https://api.deepseek.com", path: "/models", headers: bearer)
+        case "AI/ML API":
+            // /models is public on AI/ML API; /key describes the key and refuses a bad one (401).
+            return Route(vendor: "aimlapi", base: "https://api.aimlapi.com/v1", path: "/key", headers: bearer,
+                         keyHost: "api.aimlapi.com")
         default: return nil
         }
     }
@@ -97,7 +125,12 @@ public enum KeyCheck {
         guard !k.isEmpty, let r = route(provider) else { return .none }
         let custom = baseURL?.trimmingCharacters(in: .whitespacesAndNewlines)
             .trimmingCharacters(in: CharacterSet(charactersIn: "/")) ?? ""
-        let isCustom = !custom.isEmpty && custom != r.base
+        var isCustom = !custom.isEmpty && custom != r.base
+        if isCustom, let host = r.keyHost {
+            // The brain sends this key only to the official API: another base URL never gets it.
+            guard isOfficial(URL(string: custom), host: host) else { return .saveUnchecked }
+            isCustom = false
+        }
         if isCustom && !brainAllows(baseURL: custom, allowCleartext: allowCleartext) { return .saveUnchecked }
         guard let url = URL(string: (isCustom ? custom : r.base) + r.path) else { return .saveUnchecked }
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)

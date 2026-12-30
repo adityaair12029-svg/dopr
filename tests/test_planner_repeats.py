@@ -184,3 +184,18 @@ def test_app_skips_just_the_repeated_line_and_finishes_the_check(rest):
             await s.close()
 
     asyncio.run(run())
+
+
+def test_multiline_insert_is_not_replayed_with_done():
+    line = 'type "First change\\nSecond change"\n'
+    brain, _, backend, _ = _live([line, line + 'done "inserted"\n'], max_turns=2)
+    _screen_moves_after_each_action(brain)
+    asyncio.run(brain.run("append the release notes once"))
+    assert "".join(e.text for e in backend.posted if e.kind == "unicode") == "First change\nSecond change"
+
+
+def test_multiline_insert_after_moving_focus_is_allowed():
+    line = 'type "one\\ntwo"\n'
+    brain, _, backend, _ = _live([line, "click 10 20\n" + line], max_turns=2)
+    asyncio.run(brain.run("fill both fields"))
+    assert "".join(e.text for e in backend.posted if e.kind == "unicode") == "one\ntwo" * 2

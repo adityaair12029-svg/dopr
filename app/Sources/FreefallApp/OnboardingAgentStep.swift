@@ -66,7 +66,8 @@ struct OnboardingKeyForm {
 extension OnboardingView {
     static let manualProviders: [(value: String, title: String)] = [
         ("OpenAI", "OpenAI"), ("Anthropic", "Anthropic"), ("Gemini", "Gemini"),
-        ("OpenRouter", "OpenRouter"), ("DeepSeek", "DeepSeek"), ("Local", "Ollama"),
+        ("OpenRouter", "OpenRouter"), ("DeepSeek", "DeepSeek"),
+        ("AI/ML API", "AI/ML API"), ("Local", "Ollama"),
     ]
 
     var chosen: BrainLaunch.Provider { BrainLaunch.provider(named: state.provider) }
@@ -385,7 +386,20 @@ extension OnboardingView {
     static func send(_ request: URLRequest) async -> Int? {
         let session = URLSession(configuration: .ephemeral)
         defer { session.finishTasksAndInvalidate() }
-        guard let (_, response) = try? await session.data(for: request) else { return nil }
+        let redirects = KeyCheckRedirects(original: request)
+        guard let (_, response) = try? await session.data(for: request, delegate: redirects) else { return nil }
         return (response as? HTTPURLResponse)?.statusCode
+    }
+}
+
+/// Stops the key check at a redirect that would carry the key away from a
+/// host that takes it only itself (KeyCheck.redirectAllowed); the 3xx is the answer.
+final class KeyCheckRedirects: NSObject, URLSessionTaskDelegate, Sendable {
+    let original: URLRequest
+    init(original: URLRequest) { self.original = original }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest) async -> URLRequest? {
+        KeyCheck.redirectAllowed(from: original, to: request) ? request : nil
     }
 }

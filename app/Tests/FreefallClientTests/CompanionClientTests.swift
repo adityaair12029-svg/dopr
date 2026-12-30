@@ -136,6 +136,10 @@ final class FakeInputs: AudioInputListing {
     }
 
     @Test func insertGoesToTheBrainThenRunsInTheDryRunExecutor() async throws {
+        try await verifyDryRunInsert()
+    }
+
+    @MainActor private func verifyDryRunInsert() async throws {
         var config = SessionConfig()
         config.mode = .dryRun
         config.flyToTargets = false
@@ -151,13 +155,27 @@ final class FakeInputs: AudioInputListing {
         #expect(env.data["text"]?.string == "Meet at 3 pm. Bring slides.")
 
         // 2. The brain sends the gated line back as a dry-run command.
-        var done: [(WireCommand, ExecOutcome)] = []
-        s.events.commandDone = { done.append(($0, $1)) }
+        // The executor runs on a serial queue and completes on main. Wait for
+        // that callback, with a deadline only to catch a missing completion.
+        let (done, completion) = AsyncStream<(WireCommand, ExecOutcome)>.makeStream()
+        s.events.commandDone = { cmd, out in
+            completion.yield((cmd, out))
+            completion.finish()
+        }
+        let timeout = Task {
+            try await Task.sleep(for: .seconds(10))
+            completion.finish()
+        }
+        defer {
+            timeout.cancel()
+            s.events.commandDone = { _, _ in }
+        }
         let line = try #require(AnswerText.typeLine("Meet at 3 pm.\nBring slides."))
         s.queue = [WireCommand(cmdID: "c_insert", line: line, frameSeq: nil, mode: "dry-run")]
         s.pump()
-        for _ in 0..<100 where done.isEmpty { try await Task.sleep(nanoseconds: 10_000_000) }
-        let (cmd, out) = try #require(done.first)
+        var results = done.makeAsyncIterator()
+        let resultPair = await results.next()
+        let (cmd, out) = try #require(resultPair, "Dry-run Insert did not finish within 10 seconds")
         #expect(cmd.cmd_id == "c_insert")
         #expect(out.ok && out.via == "dry-run")
         #expect(!out.planned.isEmpty)  // the keys it would type; dry run posts none
