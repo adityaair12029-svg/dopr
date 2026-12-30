@@ -10,7 +10,7 @@ import httpx
 from .planner_tools import commands, has_planner_tools
 from . import _http
 from ._http import _safe_error_text
-from .base import Frame, Message, ProviderError, StreamTiming, parse_retry_after, prompt_cache_key
+from .base import Frame, Message, ProviderError, StreamTiming, parse_retry_after, key_required, prompt_cache_key
 
 
 def image_part(frame: Frame):
@@ -69,13 +69,16 @@ class OpenAIResponses:
                 tool["strict"] = False
             body.update(tool_choice="required", parallel_tool_calls=False)
         key = self.api_key or os.environ.get("OPENAI_API_KEY")
-        if not key:
+        headers: dict[str, str] = {}
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
+        elif key_required("openai", self.base_url):
             raise ProviderError("no OpenAI API key (set OPENAI_API_KEY)")
         # The pooled client of this base URL: the connection of the last turn
         # (or the session's warm-up) is reused instead of a new TLS setup.
         c = _http.client(self.base_url)
         request = c.build_request(
-            "POST", f"{self.base_url}/responses", headers={"Authorization": f"Bearer {key}"}, json=body
+            "POST", f"{self.base_url}/responses", headers=headers, json=body
         )
         try:
             response = await c.send(request, stream=True)

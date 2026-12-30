@@ -1680,8 +1680,13 @@ class Session:
             raise ValueError("busy, stop the active task first")
 
     def require_key(self, spec):
-        """Raise MissingKey when `spec` needs an API key that is not set."""
+        """Raise MissingKey when `spec` needs an API key that is not set.
+
+        A custom base URL for the vendor (a gateway that holds its own
+        credentials, or needs none) lifts the requirement: the request goes
+        out with no key and the gateway's 401 is the error if it wants one."""
         from ..cli import _key_vendors
+        from ..providers.base import key_required
 
         # One vendor for most specs; split: needs each half's key.
         for vendor in _key_vendors(spec):
@@ -1693,9 +1698,12 @@ class Session:
                     file=sys.stderr,
                     flush=True,
                 )
-            if self.cfg.api_key(vendor) is None:
-                envs = self.cfg.key_envs.get(vendor) or [vendor.upper() + "_API_KEY"]
-                raise MissingKey(vendor, envs[0], self.platform)
+            if self.cfg.api_key(vendor) is not None:
+                continue
+            if not key_required(vendor, self.cfg.base_url_unchecked(vendor)):
+                continue  # a custom endpoint: the gateway decides about keys
+            envs = self.cfg.key_envs.get(vendor) or [vendor.upper() + "_API_KEY"]
+            raise MissingKey(vendor, envs[0], self.platform)
 
     def planning_brain(self, provider=None, decider=None, *, replay=False):
         """The brain for a planned task, or for a saved routine (`replay`:
