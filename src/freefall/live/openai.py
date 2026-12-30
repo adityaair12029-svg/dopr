@@ -14,6 +14,7 @@ import base64
 import json
 import ssl
 import time
+from collections import deque
 from typing import Any, AsyncIterator, Sequence
 from urllib.parse import urlencode
 
@@ -86,6 +87,8 @@ class OpenAIRealtimeBackend:
     keep_images = 2
     vendor = "openai"
     function_call_event = "response.output_item.done"
+    text_delta_events = ("response.output_text.delta", "response.output_audio_transcript.delta")
+    audio_delta_events = ("response.output_audio.delta",)
 
     @property
     def late_user_transcripts(self) -> bool:
@@ -237,6 +240,12 @@ class OpenAIRealtimeBackend:
             await self._send({"type": "response.create"})
 
     async def events(self) -> AsyncIterator[LiveEvent]:
+        cancelled_responses: set[str] = set()
+        # Completed replies must not age out the cancellation replay window.
+        recent_done: dict[str, deque[tuple[str, str]]] = {
+            status: deque(maxlen=64) for status in ("cancelled", "completed")
+        }
+        output_events = (*self.text_delta_events, *self.audio_delta_events, self.function_call_event)
         response_id: str | None = None
         part: tuple[str, int, int] | None = None
         ambiguous = False
@@ -249,6 +258,11 @@ class OpenAIRealtimeBackend:
                 yield LiveEvent("closed")
                 return
             kind = ev.get("type", "")
+            # Reject output explicitly tagged with an already-cancelled reply.
+            if kind in output_events:
+                output_id = ev.get("response_id")
+                if isinstance(output_id, str) and output_id in cancelled_responses:
+                    continue
             if kind == "response.created":
                 new_id = (ev.get("response") or {}).get("id")
                 if response_id and new_id and response_id != new_id:
@@ -257,12 +271,7 @@ class OpenAIRealtimeBackend:
                 response_id = new_id
                 part = None
                 ambiguous = False
-            elif kind in (
-                "response.output_text.delta",
-                "response.output_audio_transcript.delta",
-                "response.output_text.done",
-                "response.output_audio_transcript.done",
-            ):
+            elif kind in (*self.text_delta_events, "response.output_text.done", "response.output_audio_transcript.done"):
                 if response_id and ev.get("response_id") and ev["response_id"] != response_id:
                     continue
                 if response_id:
@@ -277,7 +286,7 @@ class OpenAIRealtimeBackend:
                         part = (item, i, j)
                 if kind.endswith(".delta"):
                     yield LiveEvent("transcript_out", text=ev.get("delta", ""))
-            elif kind == "response.output_audio.delta":
+            elif kind in self.audio_delta_events:
                 audio = base64.b64decode(ev.get("delta", ""))
                 if self._playback is not None:
                     self._playback.append(audio, time.monotonic())
@@ -307,6 +316,25 @@ class OpenAIRealtimeBackend:
                 yield LiveEvent("tool_call", call_id=ev.get("call_id", ""), name=ev.get("name", ""), args=args)
             elif kind == "response.done":
                 resp = ev.get("response") or {}
+                status = resp.get("status")
+                done_id = resp.get("id")
+                event_id = ev.get("event_id")
+                if (
+                    isinstance(status, str)
+                    and status in recent_done
+                    and isinstance(done_id, str)
+                    and done_id
+                    and isinstance(event_id, str)
+                    and event_id
+                ):
+                    key = (done_id, event_id)
+                    seen = recent_done[status]
+                    if key in seen:
+                        continue
+                    seen.append(key)
+                if status == "cancelled":
+                    if isinstance(done_id, str) and done_id:
+                        cancelled_responses.add(done_id)
                 # A done event without an id still ends the active reply.
                 stale = bool(response_id and resp.get("id") and resp["id"] != response_id)
                 if not stale and resp.get("status") == "cancelled":
