@@ -146,7 +146,8 @@ private func shortcutState() -> (state: AppState, directory: URL, keychainServic
     #expect(await task.value == "2 drafts")
 
     // An active task or pending confirmation on the Mac refuses instead of replacing the session.
-    state.tasks = [TaskRecord(id: "a", title: "running task", state: "active", started: Date(), mode: "dry-run")]
+    state.brainSession = "s_test"
+    state.tasks = [TaskRecord(id: "a", run: "s_test/a", title: "running task", state: "active", started: Date(), mode: "dry-run")]
     #expect(await state.shortcutAsk("open Mail", mode: .background) == "Freefall is busy with another task.")
     #expect(state.session === session && state.status == .connected)
     state.tasks = []
@@ -154,7 +155,7 @@ private func shortcutState() -> (state: AppState, directory: URL, keychainServic
     #expect(await state.shortcutAsk("open Mail", mode: .background) == "Freefall is waiting for a confirmation on the Mac.")
     #expect(state.session === session && state.status == .connected)
     state.overlay.model.answerConfirm(false)
-    state.tasks = [TaskRecord(id: "b", title: "queued", state: "active", started: Date(), mode: "dry-run")]
+    state.tasks = [TaskRecord(id: "b", run: "s_test/b", title: "queued", state: "active", started: Date(), mode: "dry-run")]
     state.pendingText = ["waiting for the brain"]
     #expect(await state.shortcutAsk("open Mail", mode: .background) == "Freefall is busy with another task.")
     #expect(state.session === session && state.status == .connected)
