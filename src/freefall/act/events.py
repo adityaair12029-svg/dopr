@@ -90,7 +90,7 @@ def _units(text: str) -> int:
     return sum(2 if ord(ch) > 0xFFFF else 1 for ch in text)
 
 
-def _clusters(text: str) -> list[str]:
+def grapheme_clusters(text: str) -> list[str]:
     """Split into the glyphs the client draws: an accent stays with its base,
     an emoji with its joiner, tone or variation selector, and two regional
     indicators are one flag. Any mark counts, not only those with a combining
@@ -277,3 +277,5 @@ def release_all(held: HeldState) -> list[OSEvent]:
         if k in KEY_CODES:  # letting go never fails on a name it does not know
             evs.append(OSEvent("key_up", keycode=KEY_CODES[k], key=k, flags=held.flags))
     return evs
+
+_clusters = grapheme_clusters

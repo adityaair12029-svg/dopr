@@ -12,7 +12,9 @@ import time
 from ctypes import wintypes
 
 from .._win32 import OUR_TAG, ensure_dpi_aware
+
 from .events import OSEvent, _clusters
+
 
 INPUT_MOUSE = 0
 INPUT_KEYBOARD = 1
@@ -435,6 +437,7 @@ class WindowsBackend:
             text = (e.text or "").replace("\r\n", "\n")
             hkl = None if self._caps_lock_on() else self._foreground_hkl()
             for n, cluster in enumerate(typing_clusters(text)):
+
                 if n:
                     time.sleep(TYPE_GAP_S)
                 inputs = []
