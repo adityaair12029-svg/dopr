@@ -253,13 +253,45 @@ def problem(spec: str) -> str | None:
     return None
 
 
-def downloaded(exclude: str = "") -> str | None:
-    """A speech model on this computer that can run now, other than `exclude`:
-    push to talk's fallback when the configured speech-to-text cannot work."""
-    for spec in MODELS:
-        if spec != exclude and problem(spec) is None:
+# Parakeet detects these languages but accepts no forced language option.
+# https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3
+_PARAKEET_V3_LANGUAGES = frozenset("en es fr de bg hr cs da nl et fi el hu it lv lt mt pl pt ro sk sl sv ru uk".split())
+
+
+def _whisper_languages(spec: str) -> set[str]:
+    tokens = json.loads((model_dir(spec) / "added_tokens.json").read_text(encoding="utf-8"))
+    if not isinstance(tokens, dict):
+        raise ValueError("invalid Whisper token table")
+    return {t[2:-2] for t in tokens if re.fullmatch(r"<\|[a-z]{2,3}\|>", t)}
+
+
+def downloaded(exclude: str = "", *, language_hint: str = "") -> str | None:
+    """Prefer a ready local model covering the spoken language. Keep catalog
+    order on ties, on automatic detection and when no model matches."""
+    from .languages import normalize_language
+
+    try:
+        code = normalize_language(language_hint)
+    except ValueError:
+        # A bad hint must not mask the original transcription error.
+        code = ""
+    first = None
+    for spec, model in MODELS.items():
+        if spec == exclude or problem(spec) is not None:
+            continue
+        first = first or spec
+        if not code or code in model.languages:
             return spec
-    return None
+        if spec == "parakeet:v3" and code in _PARAKEET_V3_LANGUAGES:
+            return spec
+        if model.kind == "whisper":
+            try:
+                if code in _whisper_languages(spec):
+                    return spec
+            except (OSError, ValueError):
+                # A concurrent removal or unreadable token file gives no language match.
+                continue
+    return first
 
 
 def installed(spec: str) -> bool:
@@ -505,8 +537,7 @@ class Model:
         # onnx-asr refuses a code without one, so any other hint detects.
         self.hint_languages = set(m.languages)
         if m.kind == "whisper":
-            tokens = json.loads((model_dir(spec) / "added_tokens.json").read_text(encoding="utf-8"))
-            self.hint_languages = {t[2:-2] for t in tokens if re.fullmatch(r"<\|[a-z]{2,3}\|>", t)}
+            self.hint_languages = _whisper_languages(spec)
         self.asr = onnx_asr.load_model(
             m.kind, str(model_dir(spec)), quantization=m.variant, sess_options=opts, providers=["CPUExecutionProvider"]
         )

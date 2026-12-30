@@ -1034,7 +1034,9 @@ class Session:
         except AudioTooLong:
             raise
         except Exception as exc:
-            spec = local_speech.downloaded(exclude=self.cfg.stt)
+            spec = await asyncio.to_thread(
+                local_speech.downloaded, exclude=self.cfg.stt, language_hint=self.cfg.stt_language
+            )
             if spec is None:
                 raise
             log(

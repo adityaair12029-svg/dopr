@@ -31,7 +31,7 @@ def _route(monkeypatch, configured, local=None, downloaded="parakeet:v3"):
         return local if spec == downloaded else configured
 
     monkeypatch.setattr(session_mod, "make_stt", make)
-    monkeypatch.setattr(local_speech, "downloaded", lambda exclude="": downloaded if downloaded != exclude else None)
+    monkeypatch.setattr(local_speech, "problem", lambda spec: None if spec == downloaded else "missing")
     return asked
 
 
@@ -142,6 +142,54 @@ def test_downloaded_picks_a_ready_model_other_than_the_configured_one(monkeypatc
     assert local_speech.downloaded(exclude="canary:180m-flash") == "whisper:small"
     monkeypatch.setattr(local_speech, "problem", lambda spec: "not downloaded")
     assert local_speech.downloaded() is None
+
+
+@pytest.mark.parametrize(
+    "hint,expected",
+    [
+        ("zh-CN", "whisper:small"),
+        ("ja_JP", "whisper:small"),
+        ("fr-CA", "canary:180m-flash"),
+        ("yue", "whisper:turbo"),
+        ("auto", "canary:180m-flash"),
+        ("zz", "canary:180m-flash"),
+    ],
+)
+def test_spoken_language_reaches_a_matching_local_fallback(monkeypatch, tmp_path, hint, expected):
+    monkeypatch.setenv("FREEFALL_MODELS_DIR", str(tmp_path))
+    ready = {"canary:180m-flash", "whisper:small", "whisper:turbo"}
+    monkeypatch.setattr(local_speech, "problem", lambda spec: None if spec in ready else "missing")
+    for spec, tokens in [
+        ("whisper:small", '{"<|zh|>":1,"<|ja|>":2,"<|fr|>":3}'),
+        ("whisper:turbo", '{"<|zh|>":1,"<|ja|>":2,"<|yue|>":3}'),
+    ]:
+        folder = local_speech.model_dir(spec)
+        folder.mkdir(parents=True)
+        (folder / "added_tokens.json").write_text(tokens, encoding="utf-8")
+
+    calls = []
+
+    def recognize(spec, pcm, rate, language_hint):
+        calls.append(spec)
+        return "open safari"
+
+    monkeypatch.setattr(local_speech, "_run", recognize)
+    said, events = _started(monkeypatch, Config(stt="off", stt_language=hint))
+    assert calls == [expected]
+    assert said == ["open safari"] and events == []
+
+
+def test_detecting_models_keep_their_order_only_for_languages_they_cover(monkeypatch, tmp_path):
+    monkeypatch.setenv("FREEFALL_MODELS_DIR", str(tmp_path))
+    monkeypatch.setattr(local_speech, "problem", lambda spec: None)
+    folder = local_speech.model_dir("whisper:small")
+    folder.mkdir(parents=True)
+    (folder / "added_tokens.json").write_text('{"<|zh|>":1,"<|de|>":2}', encoding="utf-8")
+    assert local_speech.downloaded(language_hint="de") == "parakeet:v3"
+    assert local_speech.downloaded(language_hint="zh") == "whisper:small"
+    assert local_speech.downloaded(language_hint="invalid") == "parakeet:v3"
+    # Missing token files must not replace the original speech error with a file error.
+    assert local_speech.downloaded(exclude="whisper:small", language_hint="zh") == "parakeet:v3"
 
 
 def test_the_app_side_contract_is_in_the_protocol_doc():
