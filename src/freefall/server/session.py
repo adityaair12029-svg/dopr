@@ -1411,11 +1411,14 @@ class Session:
     def describe(self, t):
         if t is None:
             raise ValueError("unknown task")
+        notes = self.tasks.notes(t.id)
+        if self.tasks.request(t) != t.title:
+            notes = [redact_value(n) for n in notes]  # the planner saw what the title hides and may repeat it
         return dict(
             task_id=t.id,
             title=t.title,
             state="stopped" if t.id in self.stopped else self.task_state(t),
-            notes=self.tasks.notes(t.id),
+            notes=notes,
             # "user": typed, spoken or re-activated in the app. The app's
             # memory keeps only these, never a task the model added.
             origin="user" if t.id in self.user_tasks else "model",
@@ -2048,7 +2051,7 @@ class Session:
                 self.planning = b
                 try:
                     if routine is None:
-                        result = await b.run(t.title)
+                        result = await b.run(self.tasks.request(t))
                     else:
                         result = await routines.replay(b, routine)
                         if result is None:

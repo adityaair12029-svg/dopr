@@ -62,6 +62,7 @@ class TaskStore:
         self.next_id = next_id
         self.on_disk = not in_memory
         self._raw_notes: dict[int, str] = {}  # note id -> the note as written (on disk: stored scrubbed)
+        self._raw_titles: dict[int, str] = {}  # task id -> the request as written, when stored scrubbed
         if in_memory:
             # Sessions publish notes for every task. The rowid already orders each task's notes by id.
             self.db.execute("CREATE INDEX notes_by_task ON notes(task_id)")
@@ -74,7 +75,8 @@ class TaskStore:
 
     def add(self, title: str, activate: bool = False) -> Task:
         # The task history outlives the session: no key is stored in it.
-        title = redact_value(title)
+        # `title` is what everyone reads; the planner is given request().
+        request, title = title, redact_value(title)
         now = time.time()
         # The id first: if asking for it fails, nothing has changed yet, and the
         # active task stays active (public #1178 review: a failed id used to
@@ -93,7 +95,15 @@ class TaskStore:
             # Titles are the user's requests, stored as asked: a task is re-run
             # from its title, so it is never scrubbed.
             self._write_history("task_add", title, cur.lastrowid)
+        if title != request:
+            self._raw_titles[cur.lastrowid] = request
         return Task(cur.lastrowid, title, status)
+
+    def request(self, task: Task) -> str:
+        """The request as the user wrote it, only for the planner that runs it:
+        the scrubber also changes plain words and links ("https://x.com/@name",
+        "the Basic information page"). Everything else reads `task.title`."""
+        return self._raw_titles.get(task.id, task.title)
 
     def _deactivate(self) -> None:
         self.db.execute("UPDATE tasks SET status='queued', updated=? WHERE status='active'", (time.time(),))
