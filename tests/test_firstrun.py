@@ -50,6 +50,7 @@ def _clear_keys(monkeypatch):
         "GOOGLE_API_KEY",
         "OPENROUTER_API_KEY",
         "DEEPSEEK_API_KEY",
+        "BEATAPI_API_KEY",
         "TYPESAFE_API_KEY",
     ):
         monkeypatch.delenv(name, raising=False)

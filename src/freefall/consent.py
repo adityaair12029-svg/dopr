@@ -42,6 +42,7 @@ _VENDOR_LABELS: dict[str, str] = {
     "gemini-computer-use": "Google",
     "deepseek": "DeepSeek",
     "vercel": "Vercel",
+    "beatapi": "BeatAPI",
     "ollama": "Ollama",
     "lmstudio": "LM Studio",
     "vllm": "vLLM",
