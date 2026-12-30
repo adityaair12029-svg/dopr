@@ -2,6 +2,7 @@
 using System.IO;
 using System.Linq;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Interop;
 using System.Windows.Markup;
@@ -151,9 +152,14 @@ class Notch
         Home();
         Say("Settings saved.");
     }
+    void SetToggleName(string name)
+    {
+        AutomationProperties.SetName(C<Button>("toggle"), name);
+    }
     void Listen(bool on)
     {
         listening = on;
+        SetToggleName(on ? "Stop listening" : session ? "Stop voice session" : "Expand Freefall");
         C<TextBlock>("micLabel").Text = on ? "Cancel" : "Speak";
         C<TextBlock>("brand").Text = on ? "■ Stop mic" : session ? "■ Stop" : "Freefall";
         foreach (string n in new[] { "settings", "run", "demo", "grid" })
@@ -321,6 +327,7 @@ class Notch
         pointUntil = DateTime.MinValue;
         session = false;
         C<TextBlock>("brand").Text = "Freefall";
+        SetToggleName("Expand Freefall");
         sessionVersion++;
         ClearGrid();
         C<Button>("session").Content = "Voice session";
@@ -668,6 +675,7 @@ class Notch
         busy = true;
         cancel = false;
         C<TextBlock>("brand").Text = "■ Stop task";
+        SetToggleName("Stop task");
         Show("stop", true);
         foreach (string n in new[] { "settings", "mic", "run", "demo", "options", "task" })
             C<FrameworkElement>(n).IsEnabled = false;
@@ -693,6 +701,7 @@ class Notch
         }
         busy = false;
         C<TextBlock>("brand").Text = "Freefall";
+        SetToggleName("Expand Freefall");
         Show("stop", false);
         foreach (string n in new[] { "settings", "mic", "run", "demo", "options", "task" })
             C<FrameworkElement>(n).IsEnabled = true;

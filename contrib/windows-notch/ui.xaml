@@ -38,7 +38,7 @@
   </Window.Resources>
   <Border Background="#1E2026" CornerRadius="0,0,21,21" BorderBrush="#393B49" BorderThickness="1,0,1,1">
     <StackPanel>
-      <Button Name="toggle" Background="Transparent" Padding="0" Height="34" ToolTip="Freefall   ·   Ctrl + Alt + F to speak">
+      <Button Name="toggle" AutomationProperties.Name="Expand Freefall" Background="Transparent" Padding="0" Height="34" ToolTip="Freefall   ·   Ctrl + Alt + F to speak">
         <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
           <Path Stroke="White" StrokeThickness="1.2" Fill="#FF8352" Data="M1,1 L13,4 C24,8 16,23 6,17 Q4,15 1,1 Z" VerticalAlignment="Center"/>
           <TextBlock Name="brand" Text="Freefall" FontWeight="SemiBold" Margin="10,0,13,0"/>
