@@ -32,6 +32,8 @@ import Testing
         "ConfirmReply": { _ = try JSONDecoder().decode(ConfirmReply.self, from: $0) },
         "DriveReply": { _ = try JSONDecoder().decode(DriveReply.self, from: $0) },
         "DrawEvent": { _ = try JSONDecoder().decode(DrawEvent.self, from: $0) },
+        "PairingRevoke": { _ = try JSONDecoder().decode(PairingRevoke.self, from: $0) },
+        "PairingUpdated": { _ = try JSONDecoder().decode(PairingUpdated.self, from: $0) },
         "InputTextAppend": { _ = try JSONDecoder().decode(InputTextAppend.self, from: $0) },
         "ClientState": { _ = try JSONDecoder().decode(ClientState.self, from: $0) },
         "FrameMeta": { _ = try JSONDecoder().decode(FrameMeta.self, from: $0) },
