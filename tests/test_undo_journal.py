@@ -171,7 +171,9 @@ def test_drive_undo_refuses_when_another_app_is_in_front():
 
 def test_client_state_without_frontmost_app_clears_the_old_name():
     async def run():
-        async with client("drive") as (ws, s):
+        # No bound target app: Drive keys follow the app in front and it is
+        # named in the journal.
+        async with client("drive", target=None) as (ws, s):
             await send(ws, "client.state", held=[], frontmost_app="Mail")
             await run_text(ws, s, "type hello")
             assert s.journal[-1]["app"] == "Mail"
