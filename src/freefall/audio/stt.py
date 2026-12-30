@@ -406,6 +406,7 @@ class DeepSeekTranscription:
     """The endpoint has no model field and detects the language itself."""
 
     MAX_SECONDS = 120.0  # DeepSeek's per-request audio cap
+    RATES = frozenset({8000, 16000, 22050, 24000, 32000, 44100, 48000})
 
     def __init__(self, api_key: str | None, base_url: str):
         self.name = "deepseek:asr"
@@ -427,6 +428,14 @@ class DeepSeekTranscription:
         # error after leaving the Mac. (Push to talk can run past 2 minutes.)
         if (seconds := pcm_seconds(pcm, rate)) > self.MAX_SECONDS:
             raise AudioTooLong("DeepSeek", seconds, self.MAX_SECONDS)
+        if rate not in self.RATES:
+            # The service takes only the rates above. A file at any other rate
+            # is resampled here so it is not refused after upload. Supported
+            # rates keep their samples exactly as they are.
+            from .sources import resample
+
+            pcm = resample(pcm, rate, LOCAL_RATE)
+            rate = LOCAL_RATE
         t0 = time.perf_counter()
         resp = await client(self.base_url).post(
             f"{self.base_url}/v1/tools/asr",
