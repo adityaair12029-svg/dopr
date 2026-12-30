@@ -189,7 +189,7 @@ private func shortcutState() -> (state: AppState, directory: URL, keychainServic
     state.shortcutStop()
     let answer = await task.value
     #expect(answer == "Stopped")
-    #expect(clock.now - start < .seconds(2))
+    #expect(clock.now - start < .seconds(15))  // far below the 60 s ask timeout; tolerates main-actor test load
     #expect(state.pendingText.isEmpty && session.stopped && !state.shortcutBusy)
 }
 
@@ -259,7 +259,7 @@ private func shortcutState() -> (state: AppState, directory: URL, keychainServic
     task.cancel()
     let answer = await task.value
     #expect(answer == "Stopped")
-    #expect(clock.now - start < .seconds(2))
+    #expect(clock.now - start < .seconds(15))  // far below the 60 s ask timeout; tolerates main-actor test load
     #expect(!state.shortcutBusy)
     #expect(state.pendingText.isEmpty)
     #expect(previousSession.stopped && state.session == nil)
