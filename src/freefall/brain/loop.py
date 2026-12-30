@@ -506,6 +506,7 @@ class Brain:
         # turn that acted, and how many turns in a row repeated them.
         self._turn_actions: list[str] = []
         self._prev_actions: list[str] = []
+        self._last_insert: str | None = None
         self._repeat_streak = 0
         self.replans_skipped = 0  # stale-plan checks the element table answered without a frame upload
         # Areas (changed_rect) that changed on their own during this task, not
@@ -1323,7 +1324,16 @@ class Brain:
             return
         if "stroke_checked" not in timing.extra and self.skips_past_stroke_limit(cmd, timing, assessment):
             return
-        if cmd.verb in MUTATING and self._repeats(cmd):
+        # A successful multiline insert may extend below the viewport. A
+        # planner repeating it on the next turn would append a second copy.
+        replay = (
+            cmd.verb == "type"
+            and not self._turn_actions
+            and self._last_insert is not None
+            and cmd.args["text"] == self._last_insert
+        )
+        repeated = cmd.verb in MUTATING and self._repeats(cmd)
+        if repeated or replay:
             self._not_run(cmd)
             if assessment is not None:
                 assessment.cancel()
@@ -1332,8 +1342,12 @@ class Brain:
             timing.dispatched_t = self.clock.now()
             timing.extra["verdict"] = "deny"
             timing.extra["repeat_skipped"] = True
-            self._repeat_blocked.append("type [redacted]" if cmd.verb in ("type", "el_type") else cmd.as_written)
-            self.confirmed.append(f"{cmd.as_written} (skipped: the same action already ran in the last two turns)")
+            if replay and not repeated:
+                self.confirmed.append("type [redacted] (skipped: multiline text already inserted)")
+            else:
+                line = "type [redacted]" if cmd.verb in ("type", "el_type") else cmd.as_written
+                self._repeat_blocked.append(line)
+                self.confirmed.append(f"{cmd.as_written} (skipped: the same action already ran in the last two turns)")
             self.print(f"  SKIPPED {cmd.raw}: repeated")
             self._log("repeat_skipped", line=cmd.raw)
             self._finish_timing(timing)
@@ -1471,6 +1485,9 @@ class Brain:
         elif cmd.verb == "release" and cmd.args.get("key") == "all" and res.error is None:
             self._held_at = None
         if cmd.verb in MUTATING:
+            self._last_insert = None
+            if cmd.verb == "type" and res.error is None and not self.cfg.dry_run and "\n" in cmd.args["text"]:
+                self._last_insert = cmd.args["text"]
             # The settle wait is for the last line sent, failed or not; the
             # no-change check is for the last line that succeeded (#263): its
             # post time, seq and change count always describe that one line.
@@ -2304,6 +2321,7 @@ class Brain:
 
     async def _run(self, task: str) -> RunResult:
         self.task = task
+        self._last_insert = None
         start = self.clock.now()
         if self.tasks.active() is None:
             if self.note_task_id is None:
