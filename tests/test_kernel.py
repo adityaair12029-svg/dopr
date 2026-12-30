@@ -135,6 +135,32 @@ def test_resolver_rejects_disabled_element():
     assert resolution.reason == "disabled"
 
 
+def test_disabled_element_is_allowed_for_focus_and_point():
+    table = FakeTable({1: dict(ELEMENT, enabled=False)})
+    resolver = TargetResolver()
+    for line in ("focus #1", "point #1"):
+        cmd = parse_line(line, elements=table)
+        assert isinstance(cmd, Command)
+        resolution = resolver.resolve(cmd.action, [Observation.element_table(table)])
+        assert resolution.status is ResolutionStatus.RESOLVED, line
+        assert resolution.evidence[0].status is EvidenceStatus.VERIFIED
+
+
+def test_resolver_detects_a_new_identity_field():
+    before = {k: v for k, v in ELEMENT.items() if k != "title"}
+    action = Action.from_parts(
+        "el_press",
+        {"el": 1, "element": dict(before), "table": "table-1"},
+        "press #1",
+        mutating=True,
+    )
+    table = FakeTable({1: dict(before, title="Delete")}, table="table-1")
+    resolution = TargetResolver().resolve(action, [Observation.element_table(table)])
+    assert resolution.status is ResolutionStatus.REJECTED
+    assert resolution.reason == "stale_target"
+    assert "title" in resolution.detail
+
+
 def test_resolver_maps_valid_frame_point_and_rejects_off_screen():
     resolver = TargetResolver()
     screen = Observation.screen(frame(100, 80))

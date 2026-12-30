@@ -26,6 +26,7 @@ from .kernel import (
 
 
 _ELEMENT_IDENTITY_FIELDS = ("role", "title", "label", "placeholder", "help", "id", "x", "y", "w", "h")
+_DISABLED_ALLOWED_VERBS = {"el_focus", "el_point"}
 
 
 class TargetResolver:
@@ -149,7 +150,7 @@ class TargetResolver:
     ) -> TargetResolution:
         if target.element_id is None or target.element is None:
             return self._reject(target, "no_element", "element target has no element id or snapshot")
-        if target.element.get("enabled") is False:
+        if target.element.get("enabled") is False and action.verb not in _DISABLED_ALLOWED_VERBS:
             return self._reject(target, "disabled", f"element #{target.element_id} is disabled")
 
         if table_obs is None:
@@ -180,12 +181,12 @@ class TargetResolver:
             return self._reject(
                 target, "stale_target", f"element #{target.element_id} is not in the current table"
             )
-        if current.get("enabled") is False:
+        if current.get("enabled") is False and action.verb not in _DISABLED_ALLOWED_VERBS:
             return self._reject(target, "disabled", f"element #{target.element_id} is disabled")
         mismatched = [
             field
             for field in _ELEMENT_IDENTITY_FIELDS
-            if field in target.element and target.element.get(field) != current.get(field)
+            if target.element.get(field) != current.get(field)
         ]
         if mismatched:
             return self._reject(
