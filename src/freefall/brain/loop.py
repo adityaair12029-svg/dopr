@@ -115,6 +115,7 @@ from ..safety.gate import (
     WEB_CHAT_MAIL,
     SafetyGate,
     Verdict,
+    _goes_on_after_leaving,
     _unside,
     act_kinds,
     always_ask_target,
@@ -1074,6 +1075,51 @@ def pointer_refused_unposted(cmd: Command, res: ExecResult) -> bool:
     if cmd.verb not in UNPOSTED_POINTER_VERBS or res.error != "stale_target":
         return False
     return not (res.refusal_detail or "").startswith(GAVE_KEYBOARD_BACK)
+
+
+# Editing keys that stay inside a password field even with a chord modifier
+# (Cmd/Ctrl+A/C/X/V/Z/Y, Option/Ctrl+Left/Right/Delete, Cmd+Delete). Space is
+# left out: plain/Shift Space stays in the field, while Cmd/Option+Space can
+# open a launcher and move focus away.
+_IN_FIELD_CHORD_KEYS = frozenset(
+    {
+        "a",
+        "c",
+        "v",
+        "x",
+        "z",
+        "y",
+        "delete",
+        "forwarddelete",
+        "left",
+        "right",
+        "up",
+        "down",
+        "home",
+        "end",
+    }
+)
+
+
+def _leaves_secure_focus(cmd: Command, keys_down: set[str] | frozenset[str] = frozenset()) -> bool:
+    """Whether a line that succeeded may have moved keyboard focus out of a
+    password field (or submitted it with Return). In-field editing keys
+    (Backspace/Delete, arrows, Space, Select All, Paste, plain keys, key
+    releases) stay in the field, so `_secure_focus` stays set."""
+    v, a = cmd.verb, cmd.args
+    if v in ("click", "double", "drag", "open") or (v in ("hold", "release") and a.get("key") == "mouse"):
+        return True
+    if v in ("el_focus", "el_press"):
+        return not secure_field(a.get("element"))
+    if v in ("type", "el_type"):
+        return leaves_field_at(a["text"]) >= 0
+    if v in ("press", "hold") and a.get("key") != "mouse":
+        if keys_down & (RETURN_KEYS | {"tab", "escape"}):
+            return True
+        if keys_down & CHORD_MODIFIERS:
+            return not ((keys_down - MODIFIER_KEYS) <= _IN_FIELD_CHORD_KEYS)
+        return False
+    return False
 
 
 def keeps_app(
@@ -5550,7 +5596,7 @@ class Brain:
             return bool(keys & FOCUS_KEYS) or pastes(keys) or presses_return(cmd, held)
         if v == "hold":
             return a.get("key") in FOCUS_KEYS or presses_return(cmd, held)
-        return v in ("type", "el_type") and any(c in a["text"] for c in " \n\r")
+        return v in ("type", "el_type") and (" " in a["text"] or has_line_break(a["text"]))
 
     def _focused(self) -> list[dict]:
         """What Space or Return would press: the brain's planned focus and,
@@ -5626,6 +5672,7 @@ class Brain:
             or (v == "hold" and a.get("key") in FOCUS_KEYS)
             or presses_return(cmd, held)  # Control+M, J or O submit like Return
         )
+        type_presses = v == "type" and (" " in a["text"] or has_line_break(a["text"]))
         if v in ("press", "hold", "type", "el_type"):
             self._focus_at[id(cmd)] = self._focused()
         if v in ("click", "double") and "x" in a:
@@ -5638,7 +5685,7 @@ class Brain:
             and self._pointer_at is not None
         ):
             out += self._gate_hits(*self._pointer_at)
-        elif focus_key or (v == "type" and any(c in a["text"] for c in " \n\r")):
+        elif focus_key or type_presses or (v == "type" and _goes_on_after_leaving(a["text"])):
             out += self._focused()
         elif v == "type" or (v == "press" and pastes(set(a["keys"]))):
             # One word typed into a password, sign-in, signature or card
@@ -5654,7 +5701,7 @@ class Brain:
                 # Focus unknown: the paste or the typed word may land in any
                 # card or password field on the screen (typed: public #3208).
                 out += [e for e in screen if text_field(e) and always_ask_target(e, screen, weak=True)]
-        if v in ("type", "el_type") and any(c in a["text"] for c in " \n\r") and not self._client_stale:
+        if v in ("type", "el_type") and (" " in a["text"] or has_line_break(a["text"])) and not self._client_stale:
             # The client says a button has focus (a dialog's default button):
             # a typed space or line break reaches it, also when the line names
             # a field (an older client types through keys into whatever has focus).
@@ -5682,7 +5729,7 @@ class Brain:
             # to act (SafetyGate.assess `blind`).
             if v in ("click", "double", "drag") or (v in ("hold", "release") and a.get("key") in ("mouse", "all")):
                 blind = self._table_blind()
-            elif (focus_key or (v == "type" and any(c in a["text"] for c in " \n\r"))) and not targets:
+            elif (focus_key or type_presses) and not targets:
                 blind = "the focused element is unknown"  # as the gate words it
             elif v == "type" and not self._focus_at.get(id(cmd)):
                 # One word typed where nothing is known to have focus, on a
@@ -8366,7 +8413,7 @@ class Brain:
                 # break pressed Return in the field, which may have sent it
                 # and moved focus with it.
                 self._verified_focus = None
-            if res.error is None and not (cmd.verb in ("type", "el_type") and leaves_field_at(cmd.args["text"]) < 0):
+            if res.error is None and _leaves_secure_focus(cmd, self.gate.keys_down(cmd)):
                 # Focus may have left the password field (or Return sent it).
                 self._secure_focus = False
         self._track_planned(cmd, res, left_click, clicked)

@@ -602,3 +602,186 @@ def test_pressing_text_inside_a_hidden_pay_button_asks(monkeypatch, platform):
             assert "denied" in (await work)[0]
 
     run(go())
+
+
+@pytest.mark.parametrize("edit_line", ["press backspace", "press left", "press cmd+a"])
+def test_in_field_keys_after_refused_password_field_keep_secure_focus(monkeypatch, edit_line):
+    """In-field editing keys (Backspace, arrows, Select All) stay inside the
+    password field, so a Return after them still asks with confirmations off."""
+    monkeypatch.setenv("FREEFALL_FAKE_ANSWERS", '{"risk": 0, "step_done": 1.0}')
+
+    async def go():
+        async with _client("macos") as (ws, s):
+            work = asyncio.create_task(s.call("act", lines=['type "hunter2"', edit_line, "press return"]))
+            c = (await until(ws, "computer.commands"))["cmds"][0]
+            await send(
+                ws, "computer.command.results", results=[dict(cmd_id=c["cmd_id"], at=1, ok=False, error="secure_field")]
+            )
+            q = await until(ws, "confirm.request")
+            await send(ws, "confirm.reply", confirm_id=q["confirm_id"], approved=True)
+            c = (await until(ws, "computer.commands"))["cmds"][0]
+            assert c["line"] == 'type "hunter2"' and c.get("confirmed") is True
+            await ack(ws, c)
+            c = (await until(ws, "computer.commands"))["cmds"][0]
+            assert c["line"] == edit_line
+            await ack(ws, c)
+            q = await until(ws, "confirm.request")
+            assert "always asks: credentials" in q["summary"] and "password field" in q["summary"], q
+            await send(ws, "confirm.reply", confirm_id=q["confirm_id"], approved=False)
+            out = await work
+            assert out[0].endswith("(ok)") and out[1].endswith("(ok)") and "denied" in out[2], out
+
+    run(go())
+
+
+def test_confirmed_space_after_refused_password_field_keeps_secure_focus(monkeypatch):
+    """Typing a confirmed Space stays inside the password field, so Return
+    after it still asks."""
+    monkeypatch.setenv("FREEFALL_FAKE_ANSWERS", '{"risk": 0, "step_done": 1.0}')
+
+    async def go():
+        async with _client("macos") as (ws, s):
+            work = asyncio.create_task(s.call("act", lines=['type "hunter2"', "press space", "press return"]))
+            c = (await until(ws, "computer.commands"))["cmds"][0]
+            await send(
+                ws, "computer.command.results", results=[dict(cmd_id=c["cmd_id"], at=1, ok=False, error="secure_field")]
+            )
+            q = await until(ws, "confirm.request")
+            await send(ws, "confirm.reply", confirm_id=q["confirm_id"], approved=True)
+            c = (await until(ws, "computer.commands"))["cmds"][0]
+            assert c["line"] == 'type "hunter2"' and c.get("confirmed") is True
+            await ack(ws, c)
+            q = await until(ws, "confirm.request")
+            assert "password field" in q["summary"], q
+            await send(ws, "confirm.reply", confirm_id=q["confirm_id"], approved=True)
+            c = (await until(ws, "computer.commands"))["cmds"][0]
+            assert c["line"] == "press space" and c.get("confirmed") is True
+            await ack(ws, c)
+            q = await until(ws, "confirm.request")
+            assert "always asks: credentials" in q["summary"] and "password field" in q["summary"], q
+            await send(ws, "confirm.reply", confirm_id=q["confirm_id"], approved=False)
+            out = await work
+            assert out[0].endswith("(ok)") and out[1].endswith("(ok)") and "denied" in out[2], out
+
+    run(go())
+
+
+@pytest.mark.parametrize("leave_line", ["press tab", "press escape"])
+def test_leaving_key_after_refused_password_field_clears_secure_focus(monkeypatch, leave_line):
+    """Tab or Escape can leave the password field, clearing `_secure_focus`."""
+    monkeypatch.setenv("FREEFALL_FAKE_ANSWERS", '{"risk": 0, "step_done": 1.0}')
+
+    async def go():
+        async with _client("macos") as (ws, s):
+            work = asyncio.create_task(s.call("act", lines=['type "hunter2"', leave_line, "press return"]))
+            c = (await until(ws, "computer.commands"))["cmds"][0]
+            await send(
+                ws, "computer.command.results", results=[dict(cmd_id=c["cmd_id"], at=1, ok=False, error="secure_field")]
+            )
+            q = await until(ws, "confirm.request")
+            await send(ws, "confirm.reply", confirm_id=q["confirm_id"], approved=True)
+            c = (await until(ws, "computer.commands"))["cmds"][0]
+            await ack(ws, c)
+            c = (await until(ws, "computer.commands"))["cmds"][0]
+            assert c["line"] == leave_line
+            await ack(ws, c)
+            # Focus is now unknown (not the refused password field), so Return
+            # asks for unknown focus rather than the password-field reason.
+            q = await until(ws, "confirm.request")
+            assert q["summary"] == "press return (the focused element is unknown)", q
+            await send(ws, "confirm.reply", confirm_id=q["confirm_id"], approved=False)
+            out = await work
+            assert out[0].endswith("(ok)") and out[1].endswith("(ok)") and "denied" in out[2], out
+
+    run(go())
+
+
+def test_brain_turn_unicode_line_break_passes_reported_focus(monkeypatch):
+    """Through a real Brain turn, a non-LF/CR line break (U+2028) still passes
+    and marks fresh reported focus (`REPORTED_FOCUS`):
+    1) in Notes (`confirmations=False`), `type "a\\u2028b"` runs unasked like
+       `type "a\\nb"`;
+    2) with `ax_focus` on a button, `Brain.needs_focus` and `Brain._plan`
+       include the reported button for both `type` and `type #1`."""
+    from freefall.brain.loop import Brain, BrainConfig
+    from freefall.providers.fake import FakeProvider
+    from freefall.safety.gate import REPORTED_FOCUS
+    from freefall.safety.killswitch import KillSwitch
+
+    monkeypatch.setenv("FREEFALL_FAKE_ANSWERS", '{"risk": 0, "step_done": 1.0}')
+
+    async def go_notes():
+        planner = FakeProvider(script=['type "a\u2028b"\ndone "ok"\n'])
+        monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
+        async with _client("macos") as (ws, _):
+            await send(
+                ws,
+                "client.state",
+                held=[],
+                frontmost_app="Notes",
+                frontmost_bundle="com.apple.Notes",
+                ax_focus=dict(role="AXTextArea", title="Body"),
+            )
+            await asyncio.sleep(0.05)
+            await send(ws, "input.text.append", text="Write two lines")
+            c = (await until(ws, "computer.commands"))["cmds"][0]
+            assert c["line"] == 'type "a\u2028b"', c
+            await ack(ws, c)
+
+    run(go_notes())
+
+    btn = dict(role="AXButton", title="Delete selected")
+    b = Brain(
+        provider=FakeProvider(),
+        decider=None,
+        ring=None,
+        executor=None,
+        gate=gate("macos"),
+        clock=None,
+        killswitch=KillSwitch(),
+        config=BrainConfig(platform="macos"),
+    )
+    b.client_focus = lambda: btn
+    for cmd in (parse_line('type "a\u2028"'), line('type #1 "a\u2028"', el("macos", 1, "field", "Notes"))):
+        b._client_stale = False
+        assert b.needs_focus(cmd) is True, cmd.raw
+        plan = b._plan(cmd)
+        assert {**btn, REPORTED_FOCUS: True} in plan["targets"], (cmd.raw, plan)
+
+
+@pytest.mark.parametrize(
+    "raw,els,expected",
+    [
+        ("click 10 20", (), True),
+        ("double 10 20", (), True),
+        ("drag 1 1 9 9", (), True),
+        ('open "Notes"', (), True),
+        ("press #1", (dict(n=1, role="AXButton", title="OK", x=0, y=0, w=20, h=10),), True),
+        ("focus #1", (dict(n=1, role="AXTextField", title="Email", x=0, y=0, w=20, h=10),), True),
+        ("focus #1", (dict(n=1, role="password", x=0, y=0, w=20, h=10),), False),
+        ("press #1", (dict(n=1, role="AXSecureTextField", x=0, y=0, w=20, h=10),), False),
+        ('type "hunter2"', (), False),
+        (r'type "hunter2\t"', (), True),
+        ("press return", (), True),
+        ("press tab", (), True),
+        ("press escape", (), True),
+        ("press cmd+n", (), True),
+        ("press cmd+w", (), True),
+        ("press cmd+space", (), True),
+        ("press backspace", (), False),
+        ("press left", (), False),
+        ("press space", (), False),
+        ("press shift+space", (), False),
+        ("press cmd+a", (), False),
+        ("press cmd+v", (), False),
+        ("release a", (), False),
+    ],
+)
+def test_leaves_secure_focus_table(raw, els, expected):
+    """Direct table check of `_leaves_secure_focus` for keys/actions that stay
+    in vs. leave a password field."""
+    from freefall.brain.loop import _leaves_secure_focus
+
+    cmd = line(raw, *els) if els else parse_line(raw)
+    g = gate("macos")
+    assert _leaves_secure_focus(cmd, g.keys_down(cmd)) is expected, raw
