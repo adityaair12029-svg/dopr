@@ -234,6 +234,44 @@ def test_action_to_lines_supported_actions(action, args, expected):
         assert isinstance(parsed, Command), f"failed to parse {line!r}: {parsed!r}"
 
 
+# Public #3455: `press ,` / `hold ,` / `release ,` were rejected because the
+# line parser reads a bare comma as a separator. The adapter now emits the
+# `comma` key name, which parses back to the same key.
+@pytest.mark.parametrize("key", [",", "comma"])
+@pytest.mark.parametrize(
+    ("action", "verb"),
+    [("press_key", "press"), ("key_down", "hold"), ("key_up", "release")],
+)
+def test_the_comma_key_parses_a_clean_command(key, action, verb):
+    lines = action_to_lines(action, {"key": key}, width=1280, height=800)
+    assert lines == [f"{verb} comma"]
+    parsed = parse_line(lines[0], width=1280, height=800)
+    assert isinstance(parsed, Command), f"failed to parse {lines[0]!r}: {parsed!r}"
+    assert parsed.verb == verb
+    if verb == "press":
+        assert parsed.args == {"keys": [","]}
+    else:
+        assert parsed.args == {"key": ",", "modifier": False}
+
+
+@pytest.mark.parametrize(
+    ("keys", "expected"),
+    [
+        ([","], "press comma"),
+        ([",", "c"], "press comma+c"),
+        (["shift", ","], "press shift+comma"),
+        ("cmd+,", "press cmd+comma"),
+    ],
+)
+def test_a_comma_in_a_hotkey_parses_a_clean_command(keys, expected):
+    lines = action_to_lines("hotkey", {"keys": keys}, width=1280, height=800)
+    assert lines == [expected]
+    parsed = parse_line(lines[0], width=1280, height=800)
+    assert isinstance(parsed, Command), f"failed to parse {lines[0]!r}: {parsed!r}"
+    assert parsed.verb == "press"
+    assert "," in parsed.args["keys"]
+
+
 def _typed_text(lines):
     chunks = []
     for line in lines:

@@ -133,6 +133,19 @@ def normalize_gemini_key(raw: str) -> str | None:
     return "backspace" if sys.platform == "win32" and key == "delete" else key
 
 
+# Keys that the line parser reads as a separator when written as a bare
+# symbol (`press ,` has no key left after the comma split). Emit their key
+# name instead (`press comma`), which parses back to the same key.
+_LINE_KEY_NAMES: dict[str, str] = {
+    ",": "comma",
+}
+
+
+def _key_token(key: str) -> str:
+    """The spelling of `key` to put on a command line (see `_LINE_KEY_NAMES`)."""
+    return _LINE_KEY_NAMES.get(key, key)
+
+
 def _extract_xy(
     args: Mapping[str, Any], width: int, height: int, x_key: str = "x", y_key: str = "y"
 ) -> tuple[int, int] | None:
@@ -285,7 +298,7 @@ def action_to_lines(
         norm = normalize_gemini_key(raw_key) if isinstance(raw_key, str) else None
         if norm is None:
             return [_unsupported_say(action, data, f"unknown key {raw_key!r}")]
-        return [f"press {norm}"]
+        return [f"press {_key_token(norm)}"]
 
     if action in {"hotkey", "key_combination"}:
         raw_keys = data.get("keys")
@@ -303,21 +316,21 @@ def action_to_lines(
             if norm is None:
                 return [_unsupported_say(action, data, f"unknown key {p!r} in {raw_keys!r}")]
             normalized.append(norm)
-        return [f"press {'+'.join(normalized)}"]
+        return [f"press {'+'.join(_key_token(k) for k in normalized)}"]
 
     if action == "key_down":
         raw_key = data.get("key")
         norm = normalize_gemini_key(raw_key) if isinstance(raw_key, str) else None
         if norm is None:
             return [_unsupported_say(action, data, f"unknown key {raw_key!r}")]
-        return [f"hold {norm}"]
+        return [f"hold {_key_token(norm)}"]
 
     if action == "key_up":
         raw_key = data.get("key")
         norm = normalize_gemini_key(raw_key) if isinstance(raw_key, str) else None
         if norm is None:
             return [_unsupported_say(action, data, f"unknown key {raw_key!r}")]
-        return [f"release {norm}"]
+        return [f"release {_key_token(norm)}"]
 
     if action in {"wait", "wait_5_seconds"}:
         raw_sec = 5 if action == "wait_5_seconds" else data.get("seconds", 1)
