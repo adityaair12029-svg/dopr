@@ -1341,6 +1341,7 @@ GLOBAL_COMBOS = {
         {"option", "escape"},
         {"option", "f2"},
     ],
+    "android": [],
 }
 
 # GLOBAL_COMBOS entries that match only the chord itself: bare win or super
