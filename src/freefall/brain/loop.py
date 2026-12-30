@@ -1310,6 +1310,24 @@ class Brain:
     ) -> None:
         """Gate and run one line. `plan` is the `_plan(cmd)` the caller made
         for `assessment`; a fast line checked again gets the same keywords."""
+        # A multiline insert can extend below the viewport. If the next
+        # turn starts with the same text, do not append a second copy.
+        if (
+            cmd.verb == "type"
+            and not self._turn_actions
+            and self._last_insert is not None
+            and cmd.args["text"] == self._last_insert
+            and not self._stopping()
+        ):
+            self._not_run(cmd)
+            if assessment is not None:
+                assessment.cancel()
+            await self.gate.finalize(cmd, Verdict("deny", "repeated multiline insert"))
+            timing.dispatched_t = self.clock.now()
+            timing.extra.update(verdict="deny", repeat_skipped=True)
+            self.confirmed.append("type [redacted] (skipped: multiline text already inserted)")
+            self._finish_timing(timing)
+            return
         if self._stopping():
             self._not_run(cmd)
             self.confirmed.append(f"{cmd.as_written} (skipped: interrupted)")
@@ -1324,16 +1342,7 @@ class Brain:
             return
         if "stroke_checked" not in timing.extra and self.skips_past_stroke_limit(cmd, timing, assessment):
             return
-        # A successful multiline insert may extend below the viewport. A
-        # planner repeating it on the next turn would append a second copy.
-        replay = (
-            cmd.verb == "type"
-            and not self._turn_actions
-            and self._last_insert is not None
-            and cmd.args["text"] == self._last_insert
-        )
-        repeated = cmd.verb in MUTATING and self._repeats(cmd)
-        if repeated or replay:
+        if cmd.verb in MUTATING and self._repeats(cmd):
             self._not_run(cmd)
             if assessment is not None:
                 assessment.cancel()
@@ -1342,12 +1351,8 @@ class Brain:
             timing.dispatched_t = self.clock.now()
             timing.extra["verdict"] = "deny"
             timing.extra["repeat_skipped"] = True
-            if replay and not repeated:
-                self.confirmed.append("type [redacted] (skipped: multiline text already inserted)")
-            else:
-                line = "type [redacted]" if cmd.verb in ("type", "el_type") else cmd.as_written
-                self._repeat_blocked.append(line)
-                self.confirmed.append(f"{cmd.as_written} (skipped: the same action already ran in the last two turns)")
+            self._repeat_blocked.append("type [redacted]" if cmd.verb in ("type", "el_type") else cmd.as_written)
+            self.confirmed.append(f"{cmd.as_written} (skipped: the same action already ran in the last two turns)")
             self.print(f"  SKIPPED {cmd.raw}: repeated")
             self._log("repeat_skipped", line=cmd.raw)
             self._finish_timing(timing)
@@ -1485,13 +1490,13 @@ class Brain:
         elif cmd.verb == "release" and cmd.args.get("key") == "all" and res.error is None:
             self._held_at = None
         if cmd.verb in MUTATING:
-            self._last_insert = None
-            if cmd.verb == "type" and res.error is None and not self.cfg.dry_run and "\n" in cmd.args["text"]:
-                self._last_insert = cmd.args["text"]
             # The settle wait is for the last line sent, failed or not; the
             # no-change check is for the last line that succeeded (#263): its
             # post time, seq and change count always describe that one line.
             self._last_dispatch_t = timing.dispatched_t
+            self._last_insert = None
+            if cmd.verb == "type" and res.error is None and not self.cfg.dry_run and "\n" in cmd.args["text"]:
+                self._last_insert = cmd.args["text"]
             self._last_dispatch_client_t = res.posted_client_t
             if res.error is None:
                 self._last_mutating_cmd, self._changes_at_mutation = cmd, changes0
@@ -2320,8 +2325,8 @@ class Brain:
         return acting() if not self.cfg.dry_run and not self.cfg.guide else nullcontext()
 
     async def _run(self, task: str) -> RunResult:
-        self.task = task
         self._last_insert = None
+        self.task = task
         start = self.clock.now()
         if self.tasks.active() is None:
             if self.note_task_id is None:
