@@ -37,6 +37,10 @@ public enum Command: Equatable, Sendable {
     case holdMouse(button: MouseButton)
     case releaseMouse
     case wait(ms: Int)
+    /// Semantic wait: wait until visible non-secure text appears or disappears
+    /// on screen (bounded timeout, max 5000 ms). Never acts; Guide-safe.
+    case waitFor(text: String, ms: Int)
+    case waitGone(text: String, ms: Int)
     case inspect(x: Int, y: Int, w: Int, h: Int)
     case say(text: String)
     case done(text: String)
@@ -54,6 +58,7 @@ public enum Command: Equatable, Sendable {
     /// Fill a login saved in the Mac Keychain. The name is the only thing on
     /// the wire; values are read by the client after confirmation.
     case fillLogin(name: String)
+    case menu([String])
     /// Copy that part of the screenshot to the clipboard as a picture. The
     /// brain cuts it from the frame and sends it with the command; the client
     /// only writes the clipboard. No OS events, but it acts: refused in Guide.
@@ -79,7 +84,7 @@ public enum Command: Equatable, Sendable {
     /// there. A case added later is refused until it is listed here.
     public var isGuideSafe: Bool {
         switch self {
-        case .say, .done, .note, .taskAdd, .taskActivate, .taskDone, .wait, .inspect,
+        case .say, .done, .note, .taskAdd, .taskActivate, .taskDone, .wait, .waitFor, .waitGone, .inspect,
              .pointAt, .pointElement, .draw, .clearInk:
             return true
         default:
@@ -107,6 +112,8 @@ public enum Command: Equatable, Sendable {
         case .hold, .holdMouse: return "hold"
         case .release, .releaseMouse: return "release"
         case .wait: return "wait"
+        case .waitFor: return "wait_for"
+        case .waitGone: return "wait_gone"
         case .inspect: return "inspect"
         case .say: return "say"
         case .done: return "done"
@@ -117,6 +124,7 @@ public enum Command: Equatable, Sendable {
         case .focusElement: return "focus"
         case .open: return "open"
         case .fillLogin: return "fill_login"
+        case .menu: return "menu"
         case .copyRegion: return "copy"
         case .pointAt, .pointElement: return "point"
         case .draw(let d): return d.shape.rawValue
@@ -125,7 +133,7 @@ public enum Command: Equatable, Sendable {
     }
 
     /// Commands that change the outside world.
-    public var isMutating: Bool { ["click", "double", "drag", "type", "press", "hold", "scroll", "focus", "open", "copy", "fill_login"].contains(verb) }
+    public var isMutating: Bool { ["click", "double", "drag", "type", "press", "hold", "scroll", "focus", "open", "menu", "copy", "fill_login"].contains(verb) }
 
     /// The screenshot point a pointer command acts on (first point for drag).
     public var point: (x: Int, y: Int)? {
@@ -153,11 +161,13 @@ public struct ParsedLine: Equatable, Sendable {
 
 public enum CommandParser {
     public static let maxWaitMs = 10_000
+    public static let maxSemanticWaitMs = 5_000
+    public static let maxWaitTextChars = 120
     public static let maxTypeChars = 2_000
     static let inkVerbs: Set<String> = DrawParser.verbs
     static let verbs: Set<String> = Set([
         "move", "click", "double", "drag", "scroll", "type", "press", "hold", "release",
-        "wait", "inspect", "say", "done", "task", "note", "focus", "open", "fill", "point", "ink", "copy",
+        "wait", "wait_for", "wait_gone", "inspect", "say", "done", "task", "note", "focus", "open", "menu", "fill", "point", "ink", "copy",
     ]).union(inkVerbs)
     public static let maxElementID = 100_000
     public static let maxOpenChars = 200
@@ -169,7 +179,7 @@ public enum CommandParser {
         "key": "press", "hotkey": "press", "keypress": "press", "sleep": "wait",
         "finish": "done", "write": "type",
     ].merging(DrawParser.aliases) { a, _ in a }
-    static let stringVerbs: Set<String> = ["type", "say", "done", "note", "open"]
+    static let stringVerbs: Set<String> = ["type", "say", "done", "note", "open", "menu"]
 
     static func unquote(_ text: String) -> String {
         let s = text.trimmingCharacters(in: .whitespaces)
@@ -315,6 +325,13 @@ public enum CommandParser {
                 if text.isEmpty { return bad("type needs text") }
                 if text.count > maxTypeChars { return bad("type text longer than \(maxTypeChars) chars") }
                 return ok(.type(text: text))
+            case "menu":
+                let parts = text.components(separatedBy: ">").map { $0.trimmingCharacters(in: .whitespaces) }
+                guard quoted, text.unicodeScalars.count <= 200, (2...3).contains(parts.count),
+                      parts.allSatisfy({ !$0.isEmpty }), text.rangeOfCharacter(from: .controlCharacters) == nil else {
+                    return bad("menu needs a quoted path of 2 or 3 titles (up to 200 printable chars)")
+                }
+                return ok(.menu(parts))
             case "open":
                 let printable = !text.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) }
                 guard !text.trimmingCharacters(in: .whitespaces).isEmpty, text.count <= maxOpenChars, printable else {
@@ -389,6 +406,8 @@ public enum CommandParser {
             guard let v = nums(tokens, 1) else { return bad("wait needs MS") }
             if !(0...maxWaitMs).contains(v[0]) { return bad("wait must be 0-\(maxWaitMs) ms") }
             return ok(.wait(ms: v[0]))
+        case "wait_for", "wait_gone":
+            return semanticWait(verb: verb, verbWord: verbWord, rest: rest, ok: ok, bad: bad)
         case "task":
             let parts = rest.split(separator: " ", maxSplits: 1).map(String.init)
             let sub = parts.first?.lowercased() ?? ""
@@ -412,6 +431,50 @@ public enum CommandParser {
 }
 
 extension CommandParser {
+    /// `wait_for "text" [MS]` / `wait_gone "text" [MS]` (bounded to 0...maxSemanticWaitMs).
+    static func semanticWait(verb: String, verbWord: String, rest: String,
+                             ok: (Command) -> ParsedLine, bad: (String) -> ParsedLine) -> ParsedLine? {
+        let trimmed = rest.trimmingCharacters(in: .whitespaces)
+        guard let q = trimmed.first, q == "\"" || q == "'" else {
+            return verbWord.first?.isUppercase == true ? nil : bad("\(verb) needs quoted text: \(verb) \"text\" [MS]")
+        }
+        var i = trimmed.index(after: trimmed.startIndex)
+        var close: String.Index?
+        while i < trimmed.endIndex {
+            let ch = trimmed[i]
+            if ch == "\\" {
+                let next = trimmed.index(after: i)
+                i = next < trimmed.endIndex ? trimmed.index(after: next) : trimmed.endIndex
+                continue
+            }
+            if ch == q {
+                close = i
+                break
+            }
+            i = trimmed.index(after: i)
+        }
+        guard let end = close else { return bad("unterminated quoted string") }
+        let quotedPart = String(trimmed[...end])
+        let text = unquote(quotedPart).trimmingCharacters(in: .whitespacesAndNewlines)
+        let printable = !text.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) }
+        guard !text.isEmpty, text.count <= maxWaitTextChars, printable else {
+            return bad("\(verb) needs 1-\(maxWaitTextChars) printable chars")
+        }
+        let tail = String(trimmed[trimmed.index(after: end)...]).trimmingCharacters(in: .whitespaces)
+        var ms = maxSemanticWaitMs
+        if !tail.isEmpty {
+            let tailTokens = tail.split(whereSeparator: { $0 == " " || $0 == "," || $0 == "\t" }).map(String.init)
+            guard tailTokens.count == 1, let v = nums(tailTokens, 1) else {
+                return bad("\(verb) takes quoted text and optional MS (0-\(maxSemanticWaitMs))")
+            }
+            guard (0...maxSemanticWaitMs).contains(v[0]) else {
+                return bad("\(verb) timeout must be 0-\(maxSemanticWaitMs) ms")
+            }
+            ms = v[0]
+        }
+        return ok(verb == "wait_for" ? .waitFor(text: text, ms: ms) : .waitGone(text: text, ms: ms))
+    }
+
     /// An optional quoted label after a point (mirror of `_label`): "" when
     /// absent, nil when the tail is not one short quoted string.
     static func label(_ raw: String) -> String? {

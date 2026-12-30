@@ -7,7 +7,7 @@ import asyncio
 from freefall.brain.prompt import system_prompt
 from freefall.commands import GUIDE_VERBS, MUTATING, Rejected, describe_command, parse_line
 from freefall.providers.fake import FakeProvider
-from freefall.safety.gate import SafetyGate
+from freefall.safety.gate import GATE_FLOOR, SafetyGate
 from freefall.server.dispatch import recoverable
 from test_elements import client
 from test_server import send, until
@@ -41,6 +41,11 @@ def test_fill_login_always_confirms_even_with_confirmations_off():
         # mode=off does not skip the credential rule either.
         off = SafetyGate(None, mode="off", confirmations=False)
         assert (await off.assess(cmd)).action == "confirm"
+        # The stricter floor profile keeps the same always-ask forced verdict.
+        floor = SafetyGate(None, confirmations=False, profile=GATE_FLOOR)
+        fv = await floor.assess(cmd)
+        assert fv.action == "confirm" and fv.force and "credentials" in fv.reason
+        assert floor.in_order_verdict(cmd, fv).action == "confirm"
         # Other confirmations still turn off as before.
         other = parse_line("press cmd+delete")
         assert other.verb == "press"
@@ -98,6 +103,7 @@ def test_fill_login_reaches_the_client_with_only_its_name_even_with_confirmation
             c = (await until(ws, "computer.commands"))["cmds"][0]
             assert c["line"] == 'fill login "expense-site"'
             assert "expense-site" in c["line"] and c["mode"] == "background"
+            assert c.get("confirmed") is True  # the always-confirm verdict reaches the client
             await send(ws, "computer.command.results", results=[dict(cmd_id=c["cmd_id"], at=1, ok=True)])
             c2 = (await until(ws, "computer.commands"))["cmds"][0]
             assert c2["line"] == 'done "filled"'
