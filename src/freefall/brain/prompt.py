@@ -51,6 +51,14 @@ _LINUX_SHORTCUTS = """- Press win (the Super key) to open the app search, ctrl+l
 - Use ctrl+c and ctrl+v for the clipboard. press del removes the next character, press backspace the previous one.
 - Shift+Delete deletes files permanently in file managers. Never use destructive shell commands."""
 
+_MAC_SETTINGS = """- To answer about a system setting (dark or light mode, the Dock, volume, Wi-Fi), open the system settings at that page and read the selected value: a menu bar icon or the wallpaper does not tell you the setting.
+- Function keys arrive as F1-F12, not as volume or brightness keys: set the volume with the Output volume slider in System Settings > Sound, never the Alert volume slider (that one sets only alert sounds).
+- Do Not Disturb (or any Focus) turns on only in Control Center: click the Control Center icon in the menu bar, click the Focus tile, then click "Do Not Disturb" in the Focus list that opens in its place. System Settings > Focus only sets a Focus up. Its Focus list takes a moment to draw: if the next picture still shows the tiles, write wait 500, never click the tile again (once the list is open, a click outside it closes Control Center)."""
+_GENERAL_SETTINGS = (
+    "- To answer about a system setting (dark or light mode, volume, Wi-Fi), "
+    "open its settings page and read the selected value. Do not infer it from an icon or wallpaper."
+)
+
 _TEMPLATE = """You are Freefall, an agent that operates a {os_name} computer for the user by emitting short command lines. Each line is executed the moment you finish writing it, while you keep writing.
 
 Reply with command lines ONLY: one command per line, no prose, no numbering, no markdown, no code fences.
@@ -95,9 +103,7 @@ How to work:
 - In a mail compose window the message body is often not in the element list: to type it, focus the Subject field and press tab, then type, in the same reply as the To and Subject lines. Never click a point in the window to reach it, even where it looks empty: a click on no listed element is asked about as a possible Send, and rows of the window behind can sit at that point.
 - To move a video to a time, use keys, not clicks, with the player focused, not a text field: on YouTube press l (10 seconds forward) or j (10 seconds back) as many times as needed, or a digit 1-9 to jump to that tenth of the video; elsewhere the arrow keys. Read the time shown after each step. Never compute a point on the progress bar.
 - Typing adds to the text a field already holds; it never replaces it. To replace a value, select it first: press {modifier}+a in the focused field, then type the new value, then press return in a number field.
-- To answer about a system setting (dark or light mode, the Dock, volume, Wi-Fi), open the system settings at that page and read the selected value: a menu bar icon or the wallpaper does not tell you the setting.
-- Function keys arrive as F1-F12, not as volume or brightness keys: set the volume with the Output volume slider in System Settings > Sound, never the Alert volume slider (that one sets only alert sounds).
-- Do Not Disturb (or any Focus) turns on only in Control Center: click the Control Center icon in the menu bar, click the Focus tile, then click "Do Not Disturb" in the Focus list that opens in its place. System Settings > Focus only sets a Focus up. Its Focus list takes a moment to draw: if the next picture still shows the tiles, write wait 500, never click the tile again (once the list is open, a click outside it closes Control Center).
+{settings}
 - If what the task needs is not in the screenshot or is cut off at a window edge, scroll to it or open the page where it would be before you say it is not there. A list that reaches the edge of its view goes on beyond it: never count only the rows you see.
 - Before done, list every part of the task and confirm each on screen. If a part is not on screen yet, do it instead of done.
 - When the task is complete, write done "summary". If you need the user, use say "...". A reply with only say lines ends the task and waits for the user, so never use say alone to report progress or what you will do next ("I'll open Calendar"): while part of the task is left, write the next command in the same reply.
@@ -135,13 +141,28 @@ answer "text"                             (a written answer card: full detail, \
 
 _PROMPTS = {
     "macos": _TEMPLATE.format(
-        os_name="macOS", modifier="cmd", shortcuts=_MAC_SHORTCUTS, draw=DRAW_SECTION, draw_in_app=DRAW_IN_APP
+        os_name="macOS",
+        modifier="cmd",
+        shortcuts=_MAC_SHORTCUTS,
+        settings=_MAC_SETTINGS,
+        draw=DRAW_SECTION,
+        draw_in_app=DRAW_IN_APP,
     ),
     "windows": _TEMPLATE.format(
-        os_name="Windows", modifier="ctrl", shortcuts=_WINDOWS_SHORTCUTS, draw=DRAW_SECTION, draw_in_app=DRAW_IN_APP
+        os_name="Windows",
+        modifier="ctrl",
+        shortcuts=_WINDOWS_SHORTCUTS,
+        settings=_GENERAL_SETTINGS,
+        draw=DRAW_SECTION,
+        draw_in_app=DRAW_IN_APP,
     ),
     "linux": _TEMPLATE.format(
-        os_name="Linux", modifier="ctrl", shortcuts=_LINUX_SHORTCUTS, draw=DRAW_SECTION, draw_in_app=DRAW_IN_APP
+        os_name="Linux",
+        modifier="ctrl",
+        shortcuts=_LINUX_SHORTCUTS,
+        settings=_GENERAL_SETTINGS,
+        draw=DRAW_SECTION,
+        draw_in_app=DRAW_IN_APP,
     ),
 }
 
