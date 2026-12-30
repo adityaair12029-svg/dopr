@@ -485,9 +485,16 @@ struct PopoverView: View {
         .accessibilityValue(result == nil ? "\(s.status.rawValue), \(duration)" : duration)
     }
 
+    /// Recent's "See all": History with its search cleared, so the whole list
+    /// shows (public #3322). The footer's History keeps the search.
+    func seeAll() {
+        state.historyShowAll = true
+        openHistory()
+    }
+
     var recent: some View {
         VStack(alignment: .leading, spacing: 6) {
-            SectionHeader(text: "Recent", trailing: AnyView(Button("See all", action: openHistory).buttonStyle(LinkButton())))
+            SectionHeader(text: "Recent", trailing: AnyView(Button("See all", action: seeAll).buttonStyle(LinkButton())))
             if state.recent.isEmpty {
                 Text("Nothing yet. Ask for something above.").font(T.callout).foregroundStyle(P.ink2).frame(height: 26)
             }
