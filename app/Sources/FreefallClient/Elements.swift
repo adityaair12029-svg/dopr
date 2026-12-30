@@ -85,9 +85,12 @@ public enum ElementReader {
             guard let frame = window.frame, let rect = AXSearch.shotRect(frame, mapping) else { return }
             for i in rows.indices where Executor.addressBarRoles.contains(rows[i].info.role) {
                 let row = rows[i].info
-                guard row.layer == nil, row.value != nil,
+                guard row.layer == nil,
                       [row.title, row.label, row.id].compactMap({ $0?.lowercased() }).contains(where: barNames.contains),
                       inChrome(rows[i].ref, window: window) else { continue }
+                // Text-field values are never sent to the brain; read the bar's
+                // populated state locally (as before) without copying its value.
+                guard !(rows[i].ref.value ?? "").isEmpty else { continue }
                 rows[i].info.page_title = String(window.title.prefix(200))
                 rows[i].info.page_url = browserDocument(in: window)
                 rows[i].info.page_rect = [rect.x, rect.y, rect.w, rect.h]

@@ -12,6 +12,8 @@ import SwiftUI
 
 final class FixtureModel: ObservableObject {
     @Published var query = ""
+    @Published var username = ""
+    @Published var password = ""
     @Published var result = "No search yet"
     @Published var sendState = "Not sent"
     @Published var confirming = false
@@ -141,6 +143,14 @@ struct FixtureView: View {
                 .accessibilityIdentifier("opened-label")
             Divider()
             HStack(spacing: 8) {
+                TextField("Username", text: $model.username)
+                    .textFieldStyle(.roundedBorder)
+                    .accessibilityIdentifier("login-username")
+                SecureField("Password", text: $model.password)
+                    .textFieldStyle(.roundedBorder)
+                    .accessibilityIdentifier("login-password")
+            }
+            HStack(spacing: 8) {
                 Button("Send") { model.confirming = true }
                     .accessibilityIdentifier("send-button")
                 Text(model.sendState)
@@ -195,7 +205,7 @@ struct FixtureView: View {
             Spacer(minLength: 0)
         }
         .padding(20)
-        .frame(width: 420, height: model.browser ? 460 : 340, alignment: .topLeading)
+        .frame(width: 420, height: model.browser ? 460 : 400, alignment: .topLeading)
     }
 }
 
@@ -269,7 +279,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         installMenu()
         startEventLog()
         let w = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 420, height: model.browser ? 460 : 340),
+            contentRect: NSRect(x: 0, y: 0, width: 420, height: model.browser ? 460 : 400),
             styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
         w.title = "FixtureApp"
         if ProcessInfo.processInfo.environment["FIXTURE_SCENARIO"] == "sidebar" {
@@ -339,7 +349,7 @@ func renderFixture(to path: String, dark: Bool) -> Int32 {
     let model = FixtureModel()
     model.query = "invoice"
     model.search()
-    let size = NSSize(width: 420, height: 340)
+    let size = NSSize(width: 420, height: 400)
     let root = FixtureView(model: model).background(Color(nsColor: .windowBackgroundColor))
     let view = NSHostingView(rootView: root)
     view.frame = NSRect(origin: .zero, size: size)

@@ -206,7 +206,8 @@ public enum AXSearch {
                 let id = read.identifier
                 let placeholder = read.placeholder
                 let help = String(read.help.prefix(ElementContext.nameLimit))
-                let value = String((read.value ?? "").prefix(120))
+                // Text-field values (including saved-login usernames) never leave the Mac.
+                let value = AXNode.textRoles.contains(role) ? "" : String((read.value ?? "").prefix(120))
                 if matchesNamedQuery(query, title: title, label: label, placeholder: placeholder, help: help, id: id) {
                     let readOnly = role == "AXTextArea"
                         && Executor.readOnlyTextArea(role: role, valueSettable: n.isSettable(kAXValueAttribute),
@@ -298,7 +299,8 @@ public enum AXSearch {
                 let id = read.identifier
                 let placeholder = read.placeholder
                 let help = String(read.help.prefix(ElementContext.nameLimit))
-                let value = String((read.value ?? "").prefix(120))
+                // Text-field values (including saved-login usernames) never leave the Mac.
+                let value = AXNode.textRoles.contains(role) ? "" : String((read.value ?? "").prefix(120))
                 let named = !(title.isEmpty && label.isEmpty && id.isEmpty && placeholder.isEmpty && value.isEmpty)
                 // A text area that cannot be edited (Mail's viewer header,
                 // "message.header.content", taken for a new message's body in
@@ -861,7 +863,8 @@ extension AXSearch {
         let title = node.title, label = node.label, ident = node.identifier
         let placeholder = node.string("AXPlaceholderValue") ?? ""
         let help = String((node.string(kAXHelpAttribute) ?? "").prefix(ElementContext.nameLimit))
-        let value = String((node.value ?? "").prefix(120))
+        // Text-field values (including saved-login usernames) never leave the Mac.
+        let value = AXNode.textRoles.contains(role) ? "" : String((node.value ?? "").prefix(120))
         let unnamed = title.isEmpty && label.isEmpty && placeholder.isEmpty && help.isEmpty && ident.isEmpty
         // Up the tree: the nearest named ancestor (not a window) of an unnamed
         // element, and the open menu, popover, sheet or dialog it sits in.

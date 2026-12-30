@@ -180,6 +180,7 @@ FINDER_WITHOUT_ELEMENTS = (
 OPEN_COMMAND_LINE = (
     'open "https://example.com" or open "mailto:user@example.com" (draft only, never sends; encode spaces as %20)\n'
     'open "Name"               (open an app or folder, or switch to an app: open "Safari")\n'
+    'fill login "name"          (fill a saved login from the Mac Keychain after the user confirms and authenticates; only when the app and site match; never ask the user for the password)\n'
     "copy X Y W H              (copy that part of the screenshot to the clipboard as a picture, never as text; to copy text, select it and press cmd+c)\n"
 )
 

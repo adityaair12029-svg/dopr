@@ -1066,6 +1066,8 @@ CLOSE_TAB_TASK = re.compile(
 # a tab or document, Ctrl+Q quits (Linux apps, Firefox, Chrome).
 WINDOWS_CLOSE_COMBOS = [{"option", "f4"}, {"control", "f4"}, {"control", "w"}, {"control", "q"}]
 CLOSE_REASON = "quits or closes"
+# Credentials are always confirmed, even when confirmations are off.
+ALWAYS_CONFIRM_VERBS = {"fill_login"}
 # Lock, sleep, log out, restart, shut down and force quit (system_items.py):
 # refused unless the user's own request names the action, then asked
 # (SafetyGate.system_check).
@@ -4836,6 +4838,8 @@ class SafetyGate:
         return None
 
     def rule_check(self, cmd: Command, held: Iterable[str] = ()) -> Verdict | None:
+        if cmd.verb in ALWAYS_CONFIRM_VERBS:
+            return Verdict("confirm", "credentials are always confirmed", 1.0, 0.0, "rule", force=True)
         if cmd.verb == "menu":
             if self.profile == GATE_FLOOR and self.platform == "macos" and cmd.args["text"] in LOCAL_MENU_PATHS:
                 return None
@@ -6839,7 +6843,7 @@ class SafetyGate:
             if closes:
                 # Quit and close shortcuts ask even with confirmations off.
                 return Verdict("confirm", closes, v.risk, v.decision_ms, v.backend)
-            if not v.force:
+            if not v.force and cmd.verb not in ALWAYS_CONFIRM_VERBS:
                 return Verdict("allow", v.reason + " (confirmations off)", v.risk, v.decision_ms, v.backend)
         return v
 

@@ -2330,6 +2330,7 @@ extension Step {
         case .focusElement: return "Focused"
         case .menu: return "Pressed menu item"
         case .open(let name): return "Opened \(name)"
+        case .fillLogin(let name): return "Filled login \"\(name)\""
         case .pointAt(_, _, let l), .pointElement(_, let l): return l.isEmpty ? "Pointed" : "Pointed at \"\(l)\""
         case .draw(let d): return DrawWords.done(d)
         case .clearInk: return "Cleared the drawings"

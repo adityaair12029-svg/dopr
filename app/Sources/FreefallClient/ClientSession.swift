@@ -365,6 +365,13 @@ public final class ClientSession {
     /// Speaks `say` lines; nil = silent. Replaceable (tests use a fake).
     public var speaker: SpeechEngine?
 
+    /// Confirmation pill enrichment for `fill login`: local app/page context.
+    /// Tests replace it; it never leaves this Mac.
+    public var loginConfirmationContext: (() -> SavedLoginContext?)?
+    /// Local login context lookup (target app identity + page URL). Tests replace it.
+    public var loginContext: (pid_t) -> SavedLoginContext? = { SavedLoginContext.current(pid: $0) }
+    /// Global frames of filled login fields to mask from frames sent to the model.
+    var redactedLoginRects: [CGRect] = []
     /// For a drawing at a point: the window under it (the drawing follows it)
     /// and the password fields of the app to check (frames only). Tests
     /// replace it so they never read the real screen.
@@ -435,6 +442,25 @@ public final class ClientSession {
             DispatchQueue.main.async { self?.events.log("a press was refused: Freefall's \(public: kind) is at that point") }
         }
         if Freefall.voiceOutput, let s = config.speech { setSpeech(s, key: config.speechKey) }
+        executor.privateMode = config.isPrivate
+        executor.loginFilled = { [weak self] rects in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                for r in rects where !self.redactedLoginRects.contains(r) { self.redactedLoginRects.append(r) }
+            }
+        }
+    }
+
+    /// Local app/site context for the fill confirmation pill (never sent to the brain).
+    func fillConfirmationContext() -> SavedLoginContext? {
+        if let override = loginConfirmationContext { return override() }
+        let pid: pid_t?
+        if let target = config.targetApp {
+            pid = capturer?.bound?.pid ?? ScreenCapturer.targetProcess(target)?.processIdentifier
+        } else {
+            pid = Apps.frontmost?.processIdentifier
+        }
+        return pid.flatMap { loginContext($0) }
     }
 
     /// Whether the main thread moved the pill (`moveOwnPill`).
@@ -1456,6 +1482,14 @@ public final class ClientSession {
 
     func sendFrame(_ f: CapturedFrame) {
         guard connection.isOpen, mayTalk else { return }
+        var f = f
+        if !redactedLoginRects.isEmpty {
+            // Fail closed: without a frame we can mask, sending the original
+            // would leak the filled login fields to the model.
+            guard let masked = ScreenCapturer.redactedJPEG(f.jpeg, globalRects: redactedLoginRects, mapping: f.mapping,
+                                                           quality: config.capture.jpegQuality) else { return }
+            f.jpeg = masked
+        }
         captureRecovered()
         lastFrameSeq = max(lastFrameSeq, f.seq)
         // A frame goes out: whatever held frames before (even a capture that
@@ -2251,8 +2285,12 @@ public final class ClientSession {
     }
 
     func confirm(_ r: ConfirmRequest) {
+        var summary = r.summary
+        if let ctx = fillConfirmationContext(), let enriched = SavedLoginFill.confirmationSummary(summary, context: ctx) {
+            summary = enriched
+        }
         if let o = overlay {
-            o.model.requestConfirm(id: r.confirm_id, summary: r.summary,
+            o.model.requestConfirm(id: r.confirm_id, summary: summary,
                                    countdown: Self.confirmWait(requested: r.countdown_s, limit: confirmCountdown))
             o.presentConfirmation()
         } else {
@@ -2558,6 +2596,7 @@ public final class ClientSession {
         work.async { [weak self] in
             // Stopped while this waited on the queue: post nothing.
             guard let self, self.generation == ticket else { return }
+            backend.isCancelled = { [weak self] in self?.generation != ticket }
             // Return or Space: re-read focus right before posting. In a new
             // sheet, dialog or window since the gate's read: post nothing.
             if let check = recheck, let why = check.refusalNow() {
@@ -2997,6 +3036,7 @@ public final class ClientSession {
         // the stopped command must not stay in its corner.
         releasePillPark()
         generation = UUID()
+        executor.cancelLogin()  // abort a Touch ID prompt / fill in progress
         let released = work.sync {
             simulation.releaseAll()
             return executor.releaseAll()

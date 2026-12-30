@@ -11,6 +11,8 @@ One command per line; a line is executed as soon as its newline arrives.
     point "Click the Apply button"   (hand one mouse step to the pointer lane)
     open "Safari" | open "Downloads"  (open or bring forward an app, or open a
                                        folder; the client resolves the name)
+    fill login "name"   (fill a saved login from the Mac Keychain after the
+                         user confirms; the values never reach the model)
     copy X Y W H        (copy that part of the screenshot to the clipboard as
                          an image; the brain crops the frame, the client only
                          puts the picture on the clipboard)
@@ -69,6 +71,7 @@ VERBS = {
     "focus",
     "menu",
     "open",
+    "fill",
     "ink",
     "copy",
 } | INK_VERBS
@@ -106,6 +109,7 @@ MUTATING = {
     "open",
     "menu",
     "copy",
+    "fill_login",
     NAMED_VERB,
 } | ELEMENT_VERBS
 POINTER = {"move", "click", "double", "drag", "scroll", "inspect"}
@@ -141,6 +145,7 @@ MAX_TYPE_CHARS = 2_000
 MAX_ACT_LINES = 12
 MAX_POINT_CHARS = 200
 MAX_OPEN_CHARS = 200
+MAX_LOGIN_NAME = 64
 MAX_LABEL_CHARS = 120
 MAX_ELEMENT_ID = 100_000
 _ELEMENT = re.compile(r"#(\d{1,6})\b(.*)$", re.S)
@@ -754,6 +759,22 @@ def _parse_cut(
 
     if verb in INK_VERBS:
         return draw.parse(verb, verb_word, rest, raw, index, in_bounds, (width, height), elements, Command)
+
+    if verb == "fill":
+        m = re.match(r"login\b(.*)$", rest, re.I | re.S)
+        if not m:
+            return None if verb_word[0].isupper() else bad('fill needs: fill login "name"')
+        tail = m.group(1).strip()
+        if tail.startswith(":"):
+            tail = tail[1:].strip()
+        if _unterminated_quote(tail):
+            return bad("unterminated quoted string")
+        quoted = len(tail) >= 2 and tail[0] in "\"'" and tail[-1] == tail[0]
+        name = _unquote(tail).strip()
+        if not quoted or not name or len(name) > MAX_LOGIN_NAME or not name.isprintable():
+            return bad(f"fill login needs a quoted name (1-{MAX_LOGIN_NAME} printable chars)")
+        line = f"fill login {quote(name)}"
+        return Command("fill_login", {"name": name}, line, index, source=raw if raw != line else None)
 
     if verb in STRING_VERBS:
         quoted = len(rest) >= 2 and rest[0] in "\"'" and rest[-1] == rest[0]
