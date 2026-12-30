@@ -698,6 +698,8 @@ RECOVERY_HINTS = {
     "or say so with say.",
     "background_drag": "the mouse button cannot be held down in Background mode on Windows, so nothing was drawn, "
     "selected or moved. Use the listed elements, menus or single keys instead, or say so with say.",
+    "uia": "the UI Automation action failed because that control changed or did not accept it. Check the fresh "
+    "screenshot and updated #N element list, or click its coordinates instead.",
 }
 # The Windows client says these as bad_command, before it sends anything.
 WINDOWS_REFUSALS = {
@@ -706,6 +708,15 @@ WINDOWS_REFUSALS = {
     "bad_command: could not read the current field value": "element_read_only",
     "bad_command: no point for the click": "background_drag",
 }
+_RECOVERABLE_BAD_COMMAND = (
+    "element takes no text",
+    "element has no",
+    "not an element",
+)
+_ELEMENT_CAPABILITY_HINT = (
+    "that element does not accept that action. Check the fresh screenshot and updated #N element list for an "
+    "editable or clickable control, or click its coordinates instead."
+)
 MAX_RECOVERIES = 2  # refusals in a row before the task stops
 FOCUS_REPORT_LAG_S = 1.2  # a client.state this long after a focus move reflects it
 # Finder's own text fields, by the name the Mac client gives in a line's
@@ -994,7 +1005,14 @@ def recoverable(error, mode):
         if code in DRIVE_RECOVERABLE:
             return DRIVE_HINTS.get(code)
         return RECOVERY_HINTS.get(code) if code in DRIVE_RETRYABLE else None
-    return RECOVERY_HINTS.get(code)
+    if hint := RECOVERY_HINTS.get(code):
+        return hint
+    if code == "bad_command":
+        _, _, detail = error.partition(":")
+        lower = detail.strip().lower()
+        if any(phrase in lower for phrase in _RECOVERABLE_BAD_COMMAND):
+            return _ELEMENT_CAPABILITY_HINT
+    return None
 
 
 # Drive-mode refusals after which another turn is still safe: the client
@@ -1922,8 +1940,16 @@ class SessionBrain(Brain):
             elif held_back(error, s, frame):
                 pass  # the next turn waits for the pictures, at most frames_held_max_s
             elif error == "stale_target":
-                if not await s.ring.wait_for(lambda f: f.seq > frame.seq, 5):
+                fresh = await s.ring.wait_for(lambda f: f.seq > frame.seq, 5)
+                if not fresh:
                     self.killswitch.trigger("no fresh frame")
+                else:
+                    if hasattr(fresh, "seq") and "ax.elements" in s.capabilities:
+                        await s.elements.wait_for(fresh.seq, fresh.width, fresh.height, timeout=1.0)
+                    self.feedback.append(
+                        f"{cmd.raw} did not run (stale_target): the UI changed and element #N numbers were "
+                        "refreshed; check the new screenshot and updated element list before trying again."
+                    )
             elif (why := covered(error, cmd, s)) and self._count_refusal() < MAX_RECOVERIES:
                 self._recoveries += 1
                 self.feedback.append(why)
@@ -1959,6 +1985,10 @@ class SessionBrain(Brain):
                 # The client refused the line and posted nothing: tell the
                 # planner why and let it try another way on the next turn.
                 self._recoveries += 1
+                if error.startswith(("uia:", "bad_command:")):
+                    fresh = await s.ring.wait_for(lambda f: f.seq > frame.seq, 1.0)
+                    if fresh and hasattr(fresh, "seq") and "ax.elements" in s.capabilities:
+                        await s.elements.wait_for(fresh.seq, fresh.width, fresh.height, timeout=0.5)
                 if stepped := stepped_focus(error):
                     # A slider or stepper: never "click inside the text field"
                     # (it sent a Clock run to the timer's label field instead).
