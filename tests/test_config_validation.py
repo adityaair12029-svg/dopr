@@ -69,6 +69,21 @@ def test_finite_override_replaces_nonfinite_file_value(tmp_path):
     assert load_config(path, {"max_seconds": 30}).max_seconds == 30.0
 
 
+@pytest.mark.parametrize("value", ["-0.5", "1.5", "60"])
+def test_risk_threshold_outside_zero_to_one_is_rejected(tmp_path, monkeypatch, value):
+    # Scores are normalized to 0..1: above 1 nothing ever confirms, below 0
+    # everything does. 60 written for 60% must not silently disable the check.
+    monkeypatch.delenv("FREEFALL_RISK_THRESHOLD", raising=False)
+    with pytest.raises(ConfigError, match="risk_threshold must be between 0 and 1"):
+        load_config(write(tmp_path, f"risk_threshold = {value}\n"))
+
+
+@pytest.mark.parametrize("value", ["0", "0.6", "1"])
+def test_risk_threshold_bounds_still_load(tmp_path, monkeypatch, value):
+    monkeypatch.delenv("FREEFALL_RISK_THRESHOLD", raising=False)
+    assert load_config(write(tmp_path, f"risk_threshold = {value}\n")).risk_threshold == float(value)
+
+
 def test_integer_is_accepted_for_a_float_field(tmp_path):
     # TOML users write fps = 4, not 4.0; keep that working, as a float.
     cfg = load_config(write(tmp_path, "fps = 4\n"))

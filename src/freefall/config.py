@@ -964,6 +964,14 @@ def load_config(
             f"risk_timeout_s must be greater than 0, not {cfg.risk_timeout_s!r} "
             "(check FREEFALL_RISK_TIMEOUT_S or the config file)"
         )
+    # Risk scores are normalized to 0..1 and confirm at or above the
+    # threshold, so a threshold above 1 (60 written for 60%) never asks,
+    # and one below 0 always does. Neither is a stricter or looser setting.
+    if not 0 <= cfg.risk_threshold <= 1:
+        raise ConfigError(
+            f"risk_threshold must be between 0 and 1, not {cfg.risk_threshold!r} "
+            "(check FREEFALL_RISK_THRESHOLD or the config file)"
+        )
     early = str(cfg.stt_early or "auto").strip().lower()
     if early not in ("auto", "on", "off"):
         raise ConfigError(
