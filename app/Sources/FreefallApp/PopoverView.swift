@@ -116,6 +116,16 @@ struct PopoverView: View {
             if let offer = state.modelOffer {
                 modelOffer(offer).padding(.horizontal, 14).padding(.bottom, 10)
             }
+            if let detail = state.brainDetail {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "arrow.triangle.swap").font(.system(size: 10)).foregroundStyle(P.sky)
+                    Text(detail).font(T.caption).foregroundStyle(P.ink2).fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 14).padding(.bottom, 10)
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel("Backup model in use: \(detail)")
+            }
             if state.firstTaskPending {
                 firstTask.padding(.horizontal, 14).padding(.bottom, 10)
             }

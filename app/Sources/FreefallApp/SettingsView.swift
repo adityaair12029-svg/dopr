@@ -194,6 +194,23 @@ struct SettingsView: View {
                 }
             }
             ModelPicksNote(provider: state.provider, model: state.model)
+            LabeledContent("Backup model") {
+                HStack {
+                    Picker("", selection: Binding(get: { state.backupProvider }, set: { name in
+                        state.backupProvider = name
+                        state.backupModel = name.isEmpty ? "" : BrainLaunch.provider(named: name).defaultModel
+                        state.brainSettingsChanged()
+                    })) {
+                        Text("None").tag("")
+                        ForEach(BrainLaunch.providers.filter { !$0.scripted }, id: \.name) { Text($0.name).tag($0.name) }
+                    }.labelsHidden().frame(width: 110)
+                    TextField("", text: $state.backupModel).font(T.mono).textFieldStyle(.roundedBorder).frame(width: 130)
+                        .disabled(state.backupProvider.isEmpty)
+                        .onSubmit { state.brainSettingsChanged() }
+                }
+            }
+            Text(state.backupNote).font(T.callout).foregroundStyle(P.ink2)
+                .accessibilityLabel("Backup model: " + state.backupNote)
             ChatGPTPlanRow(state: state)
         }
     }
@@ -241,7 +258,7 @@ struct SettingsView: View {
                     }
                 }
                 if keyDraft.saveFailed { Text("Could not save to Keychain. Try again.").foregroundStyle(.red) }
-                Text("Keys stay in your login Keychain. Freefall hands the selected model's key (and the OpenAI key, for voice) only to the brain it starts on this Mac, as that process's environment: never over the network, never to files or logs. Saving a key or changing the model restarts that brain. A brain you start yourself, or a remote one, uses its own environment.")
+                Text("Keys stay in your login Keychain. Freefall hands the selected model's key (and the backup model's key, when picked, plus the OpenAI key, for voice) only to the brain it starts on this Mac, as that process's environment: never over the network, never to files or logs. Saving a key or changing the model restarts that brain. A brain you start yourself, or a remote one, uses its own environment.")
                     .font(T.callout).foregroundStyle(P.ink2)
             }
         }
@@ -263,6 +280,10 @@ struct SettingsView: View {
                     }
                 }
                 Text(state.sendingText + ".").font(T.callout).foregroundStyle(P.ink2)
+                if let line = state.backupPrivacyLine {
+                    Text(line).font(T.callout).foregroundStyle(P.ink2)
+                        .accessibilityLabel("Backup model: " + line)
+                }
                 Text(state.captureMode == .screen
                      ? "Freefall sees your whole screen — not just one page or window — so it can work across apps, plus the text and controls of the app you ask Freefall to use, even when another window covers it, and your voice."
                      : "Private mode (one app only): only that app's windows are sent; everything else is blacked out, and Freefall reads and acts in that app only. Multi-app tasks need whole screen.")

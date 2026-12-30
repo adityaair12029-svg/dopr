@@ -19,7 +19,8 @@ import time
 import unicodedata
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
-from typing import AsyncIterator, Callable, Iterable, Protocol, TextIO
+from inspect import isawaitable
+from typing import AsyncIterator, Callable, Iterable, Protocol, Sequence, TextIO
 
 from ..act.events import HeldState, OSEvent
 from ..act.executor import ExecResult, type_refusal
@@ -84,6 +85,7 @@ from ..providers.base import (
     next_step,
     unreadable_reply,
 )
+from ..providers.fallback import is_retryable_error
 from ..redact import error_text, redact, redact_value, safe_error, scrub_long_tokens
 from . import (
     done_plan,
@@ -182,6 +184,17 @@ GROUND_MAX_WORDS = 15
 # How long a run or batch that ends on an error, a cancel or a closed
 # connection waits for the move back and release that let go of the mouse.
 LET_GO_TIMEOUT_S = 3.0
+_EMPTY = object()
+
+
+async def _with_first(iterator, first):
+    """Yield the primed first chunk (when present), then the rest of the stream."""
+    if first is not _EMPTY:
+        yield first
+    async for chunk in iterator:
+        yield chunk
+
+
 # A frame hold because the client could not check the focused field of a
 # page (it fails closed: a password field and nothing it can read as
 # focused). The hold stays; the planner gets one turn on the last picture
@@ -2724,9 +2737,18 @@ class Brain:
         app_notes=None,
         front_app: FrontApp | None = None,
         frames_held: Callable[[], tuple[str, float] | None] | None = None,
+        fallback_providers: Sequence[Provider] | None = None,
+        on_fallback: Callable[[str, str], object] | None = None,
         frame_ready: Callable[[Frame], bool] | None = None,
     ):
         self.provider = provider
+        # #137: retry the same turn on the next configured provider only when
+        # the primary fails retryably before its first chunk. Each turn starts
+        # at the primary again; fallbacks are tried once per model per turn.
+        self._primary_provider = provider
+        self._fallback_provider: Provider | None = None
+        self.fallback_providers = list(fallback_providers or [])
+        self.on_fallback = on_fallback
         self.escalation_provider = escalation_provider
         self._escalate_reason = ""
         self._batch = False
@@ -9203,6 +9225,8 @@ class Brain:
     async def _next_chunk(self, stream: AsyncIterator[str]) -> str | None:
         """The reply's next chunk, None at its end, "" when the run stops first
         (`_stop_watch`): the read is cancelled, which closes the request."""
+        if self.killswitch.stopped or self.interrupted.is_set():
+            return ""
         read = asyncio.timeout(None)
         try:
             async with read:
@@ -9475,39 +9499,17 @@ class Brain:
             )
         cursor_px = self._cursor_px(frame)
         a = self.tasks.get(self.note_task_id) if self.note_task_id is not None else self.tasks.active()
-        current_line_map: dict[int, str] | None = None
-        window_id: tuple | None = None
-        elements_full: list[str] | None = None
-        elements_diff: list[str] | None = None
-        elements_anchor_turn: int | None = None
-        using_diff = False
-        reanchoring = False
-        if table is not None:
-            current_line_map = table.line_map(self.space, focused=self._focus_row(table))
-            window_id = self._ax_window_identity(table)
-            can_diff = (
-                turn > 1
-                and self._ax_anchor_lines is not None
-                and self._ax_anchor_turn is not None
-                and self._ax_anchor_user is not None
-                and self._ax_anchor_assistant is not None
-                and self._ax_anchor_window == window_id
-                and (turn - self._ax_anchor_turn) < AX_REANCHOR_TURNS
-            )
-            if can_diff:
-                diff = diff_element_lines(self._ax_anchor_lines, current_line_map)
-                if not diff.reanchor:
-                    elements_diff = diff.lines
-                    elements_anchor_turn = self._ax_anchor_turn
-                    using_diff = True
-                else:
-                    elements_full = list(current_line_map.values())
-                    reanchoring = True
-            else:
-                elements_full = list(current_line_map.values())
-                reanchoring = True
+        # Start each turn at the primary model again. A provider assigned
+        # between turns (tests, MCP overrides, escalation) becomes the new
+        # primary; our own fallback swap from the last turn is undone first.
+        if self._fallback_provider is not None and self.provider is self._fallback_provider:
+            self.provider = self._primary_provider
         else:
-            self._clear_ax_anchor()
+            self._primary_provider = self.provider
+        self._fallback_provider = None
+        candidates = [self._primary_provider, *self.fallback_providers]
+        self._turn_request_t = request_t
+        self._named_lines.clear()
         live_hints = self.state_hints()
         field_app = ""
         editor_edit = False
@@ -9531,105 +9533,244 @@ class Brain:
                     "In System Settings, select the named sidebar row directly. Read Appearance for light or "
                     "dark mode. Avoid Help menu search and Return on unseen results."
                 )
-        parts = dict(
-            task=self.task,
-            frame=frame,
-            turn=turn,
-            max_turns=self.cfg.max_turns,
-            held=self.executor.held.describe(),
-            confirmed=self._planner_history(),
-            confirmed_names=self._names_in_history(),
-            feedback=self.feedback,
-            tasks_summary=self.tasks.summary(),
-            notes=self.tasks.notes(a.id) if a and a.status != "done" else [],  # notes(None) includes every task
-            transcript=self.transcript,
-            cursor_px=cursor_px,
-            hints=[*self.hints, *live_hints],
-            dry_run=self.cfg.dry_run,
-            space=self.space,
-            elements=elements_full,
-            elements_diff=elements_diff,
-            elements_anchor_turn=elements_anchor_turn,
-            elements_truncated=bool(table and table.truncated),
-            elements_app=table.app if table else None,
-            menu_bar=table.menu_bar if table and table.menu_bar else None,
-            guide=self.cfg.guide,
-            app_notes=self.app_notes.for_app(self.notes_app(), windows=resolve_platform(self.cfg.platform) == "windows")
-            if self.app_notes
-            else None,
-        )
-        context = build_context(**parts)
-        anchor_context = build_context(**{**parts, "feedback": []}) if (reanchoring and parts["feedback"]) else context
-        # Private hints (the user's memory) and per-app notes reach the model but never the run log.
-        logged = build_context(
-            **{
-                **parts,
-                # Trace consumers resolve #N within a single turn. A compact
-                # planner diff can omit an unchanged row or reuse an old id.
-                "elements": list(current_line_map.values()) if current_line_map is not None else None,
-                "elements_diff": None,
-                "elements_anchor_turn": None,
-                "hints": [*(h for h in self.hints if h not in self.private_hints), *live_hints],
-                "app_notes": None,
-            }
-        )
-        self.feedback = []
+        self._batch = planner_tools.enabled(candidates[0], self.cfg.planner_tools, bool(self._escalate_reason))
+        self._batch_stop = False
         images = list(frames) + self.extra_images
         self.extra_images = []
-        prompt = system_prompt(
-            self.space,
-            pointer=self.pointer is not None and not self.cfg.guide,
-            elements=bool(table),
-            guide=self.cfg.guide,
-            platform=self.cfg.platform,
-            language=self.cfg.language,
-            app_client=self.cfg.app_client,
-            draw=self.cfg.draw,
-            draw_visible=self.cfg.draw_visible,
-            named=self.cfg.named_press,
-        )
-        self._batch = planner_tools.enabled(self.provider, self.cfg.planner_tools, bool(self._escalate_reason))
-        self._batch_stop = False
-        surface = self._batch_surface() if self._batch else None
-        if self._batch:
-            prompt += planner_tools.INSTRUCTION
-        if using_diff:
-            assert self._ax_anchor_user is not None and self._ax_anchor_assistant is not None
-            messages = [
-                Message("system", prompt),
-                Message("user", self._ax_anchor_user),
-                Message("assistant", self._ax_anchor_assistant),
-                Message("user", context),
-            ]
-        else:
-            messages = [Message("system", prompt), Message("user", context)]
-        self.print(
-            f"turn {turn}: frame #{frame.seq} age {1000 * (request_t - obs_t):.0f} ms, "
-            f"{frame.width}x{frame.height}, {len(frame.jpeg) // 1024} KB -> {self.provider.name}"
-        )
-        self._log(
-            "turn",
-            turn=turn,
-            frame_seq=frame.seq,
-            frame_t=frame.t,
-            request_t=request_t,
-            context=logged,
-            elements=len(table) if table else 0,
-            # How long the frame took to grab and to encode, when the capturer
-            # measured it (the e2e suite splits a step's observation clock).
-            grab_ms=(frame.meta or {}).get("grab_ms"),
-            encode_ms=(frame.meta or {}).get("encode_ms"),
-        )
+        current_line_map: dict[int, str] | None = None
+        window_id: tuple | None = None
+        reanchoring = False
+        anchor_context = ""
+        parser = None
+        surface = None
 
-        self._turn_request_t = request_t
-        self._named_lines.clear()
-        parser = LineParser(
-            width=frame.width,
-            height=frame.height,
-            space=self.space,
-            elements=table if table else None,
-            named=self.cfg.named_press and not self.cfg.guide,
-        )
+        def request_for(candidate: Provider, space: str):
+            current_line_map: dict[int, str] | None = None
+            window_id: tuple | None = None
+            elements_full: list[str] | None = None
+            elements_diff: list[str] | None = None
+            elements_anchor_turn: int | None = None
+            using_diff = False
+            reanchoring = False
+            if table is not None:
+                current_line_map = table.line_map(space, focused=self._focus_row(table))
+                window_id = self._ax_window_identity(table, space)
+                can_diff = (
+                    turn > 1
+                    and self._ax_anchor_lines is not None
+                    and self._ax_anchor_turn is not None
+                    and self._ax_anchor_user is not None
+                    and self._ax_anchor_assistant is not None
+                    and self._ax_anchor_window == window_id
+                    and (turn - self._ax_anchor_turn) < AX_REANCHOR_TURNS
+                )
+                if can_diff:
+                    diff = diff_element_lines(self._ax_anchor_lines, current_line_map)
+                    if not diff.reanchor:
+                        elements_diff = diff.lines
+                        elements_anchor_turn = self._ax_anchor_turn
+                        using_diff = True
+                    else:
+                        elements_full = list(current_line_map.values())
+                        reanchoring = True
+                else:
+                    elements_full = list(current_line_map.values())
+                    reanchoring = True
+            else:
+                self._clear_ax_anchor()
+            parts = dict(
+                task=self.task,
+                frame=frame,
+                turn=turn,
+                max_turns=self.cfg.max_turns,
+                held=self.executor.held.describe(),
+                confirmed=self._planner_history(),
+                confirmed_names=self._names_in_history(),
+                feedback=self.feedback,
+                tasks_summary=self.tasks.summary(),
+                notes=self.tasks.notes(a.id) if a and a.status != "done" else [],  # notes(None) includes every task
+                transcript=self.transcript,
+                cursor_px=cursor_px,
+                hints=[*self.hints, *live_hints],
+                dry_run=self.cfg.dry_run,
+                space=space,
+                elements=elements_full,
+                elements_diff=elements_diff,
+                elements_anchor_turn=elements_anchor_turn,
+                elements_truncated=bool(table and table.truncated),
+                elements_app=table.app if table else None,
+                menu_bar=table.menu_bar if table and table.menu_bar else None,
+                guide=self.cfg.guide,
+                app_notes=self.app_notes.for_app(
+                    self.notes_app(), windows=resolve_platform(self.cfg.platform) == "windows"
+                )
+                if self.app_notes
+                else None,
+            )
+            context = build_context(**parts)
+            anchor_context = (
+                build_context(**{**parts, "feedback": []}) if (reanchoring and parts["feedback"]) else context
+            )
+            # Private hints (the user's memory) and per-app notes reach the model but never the run log.
+            logged = build_context(
+                **{
+                    **parts,
+                    # Trace consumers resolve #N within a single turn. A compact
+                    # planner diff can omit an unchanged row or reuse an old id.
+                    "elements": list(current_line_map.values()) if current_line_map is not None else None,
+                    "elements_diff": None,
+                    "elements_anchor_turn": None,
+                    "hints": [*(h for h in self.hints if h not in self.private_hints), *live_hints],
+                    "app_notes": None,
+                }
+            )
+            prompt = system_prompt(
+                space,
+                pointer=self.pointer is not None and not self.cfg.guide,
+                elements=bool(table),
+                guide=self.cfg.guide,
+                platform=self.cfg.platform,
+                language=self.cfg.language,
+                app_client=self.cfg.app_client,
+                draw=self.cfg.draw,
+                draw_visible=self.cfg.draw_visible,
+                named=self.cfg.named_press,
+            )
+            batch = planner_tools.enabled(candidate, self.cfg.planner_tools, bool(self._escalate_reason))
+            if batch:
+                prompt += planner_tools.INSTRUCTION
+            if using_diff:
+                assert self._ax_anchor_user is not None and self._ax_anchor_assistant is not None
+                messages = [
+                    Message("system", prompt),
+                    Message("user", self._ax_anchor_user),
+                    Message("assistant", self._ax_anchor_assistant),
+                    Message("user", context),
+                ]
+            else:
+                messages = [Message("system", prompt), Message("user", context)]
+            parser = LineParser(
+                width=frame.width,
+                height=frame.height,
+                space=space,
+                elements=table if table else None,
+                named=self.cfg.named_press and not self.cfg.guide,
+            )
+            return {
+                "messages": messages,
+                "logged": logged,
+                "parser": parser,
+                "batch": batch,
+                "surface": self._batch_surface() if batch else None,
+                "current_line_map": current_line_map,
+                "window_id": window_id,
+                "reanchoring": reanchoring,
+                "anchor_context": anchor_context,
+            }
+
+        async def open_stream():
+            """Start the primary provider, or the next fallback after a retryable
+            failure before any chunk arrived. A failure after this returns (mid
+            stream) is never retried: commands may already have run."""
+            nonlocal current_line_map, window_id, reanchoring, anchor_context, parser, surface
+            logged_turn = False
+
+            def log_started(candidate: Provider, logged: str) -> None:
+                nonlocal logged_turn
+                if logged_turn:
+                    return
+                logged_turn = True
+                self.feedback = []
+                self.print(
+                    f"turn {turn}: frame #{frame.seq} age {1000 * (request_t - obs_t):.0f} ms, "
+                    f"{frame.width}x{frame.height}, {len(frame.jpeg) // 1024} KB -> {candidate.name}"
+                )
+                self._log(
+                    "turn",
+                    turn=turn,
+                    frame_seq=frame.seq,
+                    frame_t=frame.t,
+                    request_t=request_t,
+                    context=logged,
+                    elements=len(table) if table else 0,
+                    # How long the frame took to grab and to encode, when the capturer
+                    # measured it (the e2e suite splits a step's observation clock).
+                    grab_ms=(frame.meta or {}).get("grab_ms"),
+                    encode_ms=(frame.meta or {}).get("encode_ms"),
+                )
+
+            for i, candidate in enumerate(candidates):
+                space = coordinate_space(candidate, self.cfg.coordinate_space)
+                prepared = request_for(candidate, space)
+                if self.killswitch.stopped or self.interrupted.is_set():
+                    # Stopped while moving to this provider: never send it the screen.
+                    async def stopped_stream():
+                        if False:
+                            yield ""
+
+                    return stopped_stream(), stopped_stream(), "", prepared["parser"]
+                self.space = space
+                self.provider = candidate
+                if len(candidates) == 1:
+                    # No fallback configured: keep the turn log and print before
+                    # the request, exactly as before (#137).
+                    log_started(candidate, prepared["logged"])
+                stream = None
+                handed = False
+                try:
+                    tool_args = {"tools": planner_tools.TOOLS} if prepared["batch"] else {}
+                    stream = candidate.stream(
+                        prepared["messages"], images=images, max_tokens=self.cfg.max_tokens, **tool_args
+                    )
+                    iterator = stream.__aiter__()
+                    # The first chunk is read here so a failure before any output
+                    # can move to the next provider; _next_chunk keeps the run's
+                    # stop watcher able to cancel this wait.
+                    raw_first = await self._next_chunk(iterator)
+                    first: object = _EMPTY if raw_first is None else raw_first
+                    handed = True
+                except Exception as exc:
+                    if i + 1 >= len(candidates) or not is_retryable_error(exc):
+                        raise
+                    nxt = candidates[i + 1]
+                    from_name = str(getattr(candidate, "name", "") or "the model")
+                    to_name = str(getattr(nxt, "name", "") or "the model")
+                    detail = error_text(exc, limit=300)
+                    self._log(
+                        "provider_fallback",
+                        turn=turn,
+                        from_provider=from_name,
+                        to_provider=to_name,
+                        error=detail,
+                    )
+                    self.print(f"provider {from_name} failed ({detail[:160]}); switching to {to_name}")
+                    if self.on_fallback is not None:
+                        outcome = self.on_fallback(from_name, to_name)
+                        if isawaitable(outcome):
+                            await outcome
+                    continue
+                finally:
+                    if not handed and stream is not None:
+                        aclose = getattr(stream, "aclose", None)
+                        if aclose:
+                            try:
+                                await aclose()
+                            except Exception:
+                                pass
+                log_started(candidate, prepared["logged"])
+                if candidate is not self._primary_provider:
+                    self._fallback_provider = candidate
+                self._batch = prepared["batch"]
+                self._batch_stop = False
+                surface = prepared["surface"]
+                current_line_map = prepared["current_line_map"]
+                window_id = prepared["window_id"]
+                reanchoring = prepared["reanchoring"]
+                anchor_context = prepared["anchor_context"]
+                parser = prepared["parser"]
+                return stream, iterator, first, parser
+            raise AssertionError("no provider candidate")
+
         queue: asyncio.Queue = asyncio.Queue()
         n_cmds = 0
         unfinished = 0  # lines queued or dispatching: a streamed say waits for none
@@ -9741,8 +9882,7 @@ class Brain:
         replan = self.cfg.replan_check if self.cfg.replan_check is not None else not self.cfg.dry_run
         if replan and not self.cfg.guide:
             replan_task = asyncio.create_task(self._replan_watch(request_t))
-        tool_args = {"tools": planner_tools.TOOLS} if self._batch else {}
-        stream = self.provider.stream(messages, images=images, max_tokens=self.cfg.max_tokens, **tool_args)
+        stream = None
         stop_task = asyncio.create_task(self._stop_watch())
         line_start: float | None = None
         stopped = False
@@ -9909,7 +10049,10 @@ class Brain:
         streamed_any = False  # this reply showed a say line's words before the line was complete
         streamed_at = 0.0  # time.monotonic() of the last words shown
         try:
-            while (raw_chunk := await self._next_chunk(stream)) is not None:
+            stream, iterator, first, parser = await open_stream()
+            deferred = self._batch
+            chunks = _with_first(iterator, first)
+            while (raw_chunk := await self._next_chunk(chunks)) is not None:
                 now = self.clock.now()
                 if self.killswitch.stopped or self.interrupted.is_set():
                     stopped = True
@@ -12974,7 +13117,7 @@ class Brain:
         self._ax_anchor_user = None
         self._ax_anchor_assistant = None
 
-    def _ax_window_identity(self, table: ElementTable) -> tuple:
+    def _ax_window_identity(self, table: ElementTable, space: str | None = None) -> tuple:
         """App/window/frame key for AX-tree anchor stability; any change triggers
         a fresh full-table anchor on the next turn."""
         state = getattr(getattr(self.executor, "s", None), "state", None)
@@ -13001,7 +13144,7 @@ class Brain:
             win_id,
             table.width,
             table.height,
-            self.space,
+            self.space if space is None else space,
         )
 
     async def _run(self, task: str) -> RunResult:
@@ -13417,7 +13560,9 @@ class Brain:
                     )
                     turn -= 1  # the same turn again
                     continue
-                wait = blip_delay(exc) if self._model_failed else None
+                # With configured fallbacks this turn already tried each model once; do not
+                # retry the primary again on top of the fallback pass.
+                wait = blip_delay(exc) if self._model_failed and not self.fallback_providers else None
                 if wait is not None and not blip_retried and self._turn_commands == 0 and not self.killswitch.stopped:
                     # A model blip (busy, a 5xx, a timeout, a dropped stream)
                     # before any line of this turn went to the dispatcher:

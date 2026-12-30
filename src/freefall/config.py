@@ -77,6 +77,7 @@ def gate_profile_notice(cfg) -> str | None:
 FREEFALL_ENVS = {
     "FREEFALL_ESCALATE_MODEL": "escalate_model",
     "FREEFALL_PLANNER_TOOLS": "planner_tools",
+    "FREEFALL_FALLBACK": "fallback",
     "FREEFALL_POINTER": "pointer",
     "FREEFALL_DEXTER_URL": "dexter_url",
     "FREEFALL_POINTER_GUARD_BOX": "pointer_guard_box",
@@ -206,6 +207,7 @@ _CWD_CONFIG_REFUSED = frozenset(
         # Where the screen and the voice go: a cloned repo must not pick
         # another company than the one the user chose.
         "provider",
+        "fallback",
         "escalate_model",
         "planner_tools",
         "stt",
@@ -322,6 +324,10 @@ class Config:
     planner_tools: str = "off"
     provider: str = "openrouter:openai/gpt-6.1-terra"  # default v0.4.0 planner (first_model.default_spec)
     decider: str = "openai:gpt-6-luna"
+    # On a retryable failure before the first token (429, 5xx, timeout),
+    # retry the same turn on the next provider in this list, once per model.
+    # Trusted user config/env/CLI only: a fallback receives the same frames.
+    fallback: list[str] = field(default_factory=list)
     dry_run: bool = True
 
     # capture
@@ -885,6 +891,7 @@ def load_config(
         _app_provider(cfg, app_provider, "provider" in named)
         named.add("provider")
     cfg.named = frozenset(named)
+    cfg.fallback = [spec.strip() for spec in cfg.fallback if spec.strip()]
     # Before the finite check, so a nan threshold gets the same words as 60.
     why = risk_threshold_error(cfg.risk_threshold)
     if why:

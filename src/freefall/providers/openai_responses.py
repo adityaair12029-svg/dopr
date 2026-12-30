@@ -10,7 +10,7 @@ import httpx
 from .planner_tools import commands, has_planner_tools
 from . import _http
 from ._http import _safe_error_text
-from .base import Frame, Message, ProviderError, StreamTiming, parse_retry_after, prompt_cache_key
+from .base import Frame, Message, ProviderError, StreamTiming, parse_retry_after, prompt_cache_key, retryable_status
 
 
 def image_part(frame: Frame):
@@ -94,6 +94,7 @@ class OpenAIResponses:
                     f"HTTP {response.status_code} from {host}" + (f": {reason}" if reason else ""),
                     status=response.status_code,
                     retry_after=parse_retry_after(response.headers.get("retry-after")),
+                    retryable=retryable_status(response.status_code),
                 )
             saw_event = False
             message = None  # which output message the last text was in
