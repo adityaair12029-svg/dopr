@@ -8402,6 +8402,8 @@ class Brain:
             returned = cmd.verb == "press" and RETURN_KEYS & {str(k).lower() for k in cmd.args.get("keys", ())}
             self._return_t = timing.dispatched_t if returned and res.error is None else None
             if res.error is None:
+                if not self.cfg.dry_run:
+                    self._action_acknowledged = True
                 self._last_mutating_cmd, self._changes_at_mutation = cmd, changes0
                 self._last_mutating_via = res.via
                 self._seq_at_mutation = seq0
@@ -12392,6 +12394,7 @@ class Brain:
                 )
         utterance = self.transcript[-1] if self.transcript else task
         grounded = False
+        self._action_acknowledged = False
         result = RunResult("max_turns")
         turn = 0
         self._retry_zoom = None
@@ -12729,6 +12732,11 @@ class Brain:
                 result.status, result.error = "error", error_text(exc)
                 if self._model_failed and (step := next_step(exc)):
                     tried = " after one retry" if blip_retried else ""
+                    from ..providers.base import certificate_failure
+
+                    if self._action_acknowledged and (wait is not None or certificate_failure(exc)):
+                        warning = "An action already ran. Check the app before repeating any steps."
+                        step = warning if wait is not None else f"{warning} {step}"
                     result.error = f"{step} (the model call failed{tried}: {error_text(exc, limit=200)})"
                 if unreadable and reread:
                     result.error = (
