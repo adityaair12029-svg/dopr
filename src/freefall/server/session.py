@@ -1401,7 +1401,7 @@ class Session:
                 # that reads the app it works in (PROTOCOL.md, takes_tables).
                 if not self.takes_tables:
                     raise ValueError("element tables need a client with a target app or screen capture")
-                self.elements.receive(d)
+                self.elements.receive(d, ordered=True)
             case "task.activate" | "task.dismiss" | "task.finish":
                 key = int(d["task_id"])
                 if not self.tasks.get(key):
