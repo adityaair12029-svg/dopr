@@ -11,6 +11,8 @@
 //! everything under them are never listed. The OS crates normalize roles
 //! (UI Automation control types, AT-SPI roles) before calling in here.
 
+use std::rc::Rc;
+
 use crate::protocol::{AxElement, DisplayInfo};
 
 /// One app instance. A pid alone can be reused; the start time pins it.
@@ -509,17 +511,18 @@ pub fn gate_table(roots: &[AxNode], binding: TargetBinding, frame: [u32; 2], tab
         .collect()
 }
 
-type Found<'a> = Vec<(u8, &'a AxNode, Option<String>)>;
+// Share each dialog until we know which rows survive the cutoff.
+type Candidate<'a> = (u8, &'a AxNode, Option<Rc<String>>, usize);
 
 /// The nodes of the bound target that make a row (`listed`: which may),
-/// sorted as the table lists them.
+/// in traversal order. Filtering runs before the cutoff for each table.
 fn rows<'a>(
     roots: &'a [AxNode],
     binding: TargetBinding,
     frame: [u32; 2],
     listed: &dyn Fn(&AxNode) -> bool,
-) -> Found<'a> {
-    let mut found: Found = Vec::new();
+) -> Vec<Candidate<'a>> {
+    let mut found = Vec::new();
     /// `dialog`: the text of the innermost dialog `n` sits in. A dialog with
     /// no text keeps the one around it: the field is never dropped.
     fn walk<'a>(
@@ -527,8 +530,8 @@ fn rows<'a>(
         binding: TargetBinding,
         frame: [u32; 2],
         listed: &dyn Fn(&AxNode) -> bool,
-        dialog: Option<&str>,
-        out: &mut Found<'a>,
+        dialog: Option<&Rc<String>>,
+        out: &mut Vec<Candidate<'a>>,
     ) {
         if n.owner != Some(binding) {
             return; // the whole subtree
@@ -538,7 +541,7 @@ fn rows<'a>(
         let inside = w > 0 && h > 0 && cx >= 0 && cy >= 0 && cx < frame[0] as i64 && cy < frame[1] as i64 && listed(n);
         if n.secure {
             if inside && w > 1 && h > 1 {
-                out.push((if n.enabled { 0 } else { 1 }, n, None));
+                out.push((if n.enabled { 0 } else { 1 }, n, None, out.len()));
             }
             return; // nothing under it
         }
@@ -550,10 +553,14 @@ fn rows<'a>(
             None
         };
         if let (Some(g), true) = (group, inside) {
-            out.push((g, n, dialog.map(str::to_string)));
+            out.push((g, n, dialog.cloned(), out.len()));
         }
-        let own = n.dialog.then(|| dialog_text(n, binding)).filter(|t| !t.is_empty());
-        let inner = own.as_deref().or(dialog);
+        let own = n
+            .dialog
+            .then(|| dialog_text(n, binding))
+            .filter(|t| !t.is_empty())
+            .map(Rc::new);
+        let inner = own.as_ref().or(dialog);
         for c in &n.children {
             walk(c, binding, frame, listed, inner, out);
         }
@@ -561,17 +568,22 @@ fn rows<'a>(
     for r in roots {
         walk(r, binding, frame, listed, None, &mut found);
     }
-    found.sort_by_key(|(g, n, _)| (*g, n.rect[1], n.rect[0]));
     found
 }
 
-/// The first MAX_ELEMENTS rows, numbered from 1.
-fn number(found: Found) -> Vec<AxElement> {
+/// The first MAX_ELEMENTS rows in reading order, numbered from 1.
+fn number(mut found: Vec<Candidate<'_>>) -> Vec<AxElement> {
+    // The visit index keeps ties stable even across the partition boundary.
+    let key = |(g, n, _, visit): &Candidate<'_>| (*g, n.rect[1], n.rect[0], *visit);
+    if found.len() > MAX_ELEMENTS && !found.is_sorted_by_key(key) {
+        found.select_nth_unstable_by_key(MAX_ELEMENTS, key);
+    }
+    found.truncate(MAX_ELEMENTS);
+    found.sort_unstable_by_key(key);
     found
         .into_iter()
-        .take(MAX_ELEMENTS)
         .enumerate()
-        .map(|(i, (_, n, dialog))| {
+        .map(|(i, (_, n, dialog, _))| {
             if n.secure {
                 // Role and frame only: no name, value or dialog text.
                 AxElement {
@@ -593,7 +605,7 @@ fn number(found: Found) -> Vec<AxElement> {
                     id: n.id.clone(),
                     value: n.value.clone(),
                     enabled: (!n.enabled).then_some(false),
-                    dialog,
+                    dialog: dialog.as_deref().cloned(),
                     x: n.rect[0],
                     y: n.rect[1],
                     w: n.rect[2],
@@ -856,6 +868,109 @@ mod tests {
         let many: Vec<AxNode> = (0..200).map(|i| node("button", "b", APP, [i, 0, 1, 1])).collect();
         let (table, truncated) = element_table(&many, APP, [400, 300]);
         assert_eq!((table.len(), truncated), (MAX_ELEMENTS, true));
+    }
+
+    #[test]
+    fn capped_table_matches_stable_reading_order_even_when_controls_overlap() {
+        let mut dialog = node("group", "Choose a file", APP, [0, 0, 400, 300]);
+        dialog.dialog = true;
+        // Include later controls that outrank earlier ones and many ties at
+        // the cutoff. Identical coordinates must keep traversal order.
+        for i in 0..600 {
+            let role = if i % 3 == 0 { "image" } else { "button" };
+            let mut child = node(role, &i.to_string(), APP, [i % 5, i % 7, 10, 10]);
+            child.enabled = i % 4 != 0;
+            dialog.children.push(child);
+        }
+        for count in [MAX_ELEMENTS - 1, MAX_ELEMENTS, MAX_ELEMENTS + 1, 600] {
+            let mut root = dialog.clone();
+            root.children.truncate(count);
+            let (table, truncated) = element_table(std::slice::from_ref(&root), APP, [400, 300]);
+            assert_eq!(truncated, count > MAX_ELEMENTS);
+            assert_eq!(table.len(), count.min(MAX_ELEMENTS));
+            root.children.sort_by_key(|n| {
+                (
+                    n.role == "image",
+                    n.role == "button" && !n.enabled,
+                    n.rect[1],
+                    n.rect[0],
+                )
+            });
+            for (i, (row, expected)) in table.iter().zip(root.children).enumerate() {
+                assert_eq!(row.n, Some(i as u32 + 1));
+                assert_eq!(row.title, expected.title);
+                assert_eq!(row.dialog.as_deref(), Some("Choose a file"));
+            }
+        }
+    }
+
+    #[test]
+    fn candidates_in_one_dialog_share_text_before_the_cutoff() {
+        let mut dialog = node("group", "Choose a file", APP, [0, 0, 400, 300]);
+        dialog.dialog = true;
+        dialog.children = vec![node("button", "OK", APP, [10, 10, 20, 20]); MAX_ELEMENTS + 1];
+
+        // Even rows that will be discarded should share one nonempty string.
+        let candidates = rows(std::slice::from_ref(&dialog), APP, [400, 300], &|n| !n.offscreen);
+        assert_eq!(candidates.len(), MAX_ELEMENTS + 1);
+        let first = candidates[0].2.as_ref().unwrap().as_str();
+        assert_eq!(first, "Choose a file");
+        for candidate in &candidates[1..] {
+            assert!(std::ptr::eq(first, candidate.2.as_ref().unwrap().as_str()));
+        }
+    }
+
+    #[test]
+    fn ordered_cutoff_keeps_the_outer_dialog_after_a_nested_one() {
+        // All buttons tie. The first button after the nested dialog takes the last slot.
+        let rect = [10, 10, 20, 20];
+        let mut inner = node("group", "Inner", APP, rect);
+        inner.dialog = true;
+        inner.children = vec![node("button", "OK", APP, rect); MAX_ELEMENTS - 1];
+        let mut outer = node("group", "Outer", APP, rect);
+        outer.dialog = true;
+        outer.children = vec![
+            inner,
+            node("button", "Save", APP, rect),
+            node("button", "Cancel", APP, rect),
+        ];
+
+        let (table, truncated) = element_table(&[outer], APP, [400, 300]);
+        assert_eq!((table.len(), truncated), (MAX_ELEMENTS, true));
+        let (last, earlier) = table.split_last().unwrap();
+        assert!(earlier.iter().all(|row| row.dialog.as_deref() == Some("Inner")));
+        assert_eq!(
+            (last.title.as_deref(), last.dialog.as_deref()),
+            (Some("Save"), Some("Outer"))
+        );
+    }
+
+    #[test]
+    fn gate_caps_first_read_rows_before_removing_visible_matches() {
+        let mut shared = node("button", "Visible", APP, [0, 0, 10, 10]);
+        shared.first_read = true;
+        let mut roots = vec![shared];
+        for i in 0..MAX_ELEMENTS {
+            let mut n = node("button", &i.to_string(), APP, [0, 30, 10, 10]);
+            n.offscreen = true;
+            n.first_read = true;
+            roots.push(n);
+        }
+        // The last node outranks the tied rows, but must never expose its name.
+        let mut password = node("field", "Password", APP, [0, 10, 10, 10]);
+        password.secure = true;
+        password.offscreen = true;
+        password.first_read = true;
+        roots.push(password);
+        let (table, truncated) = element_table(&roots, APP, [400, 300]);
+        assert_eq!((table.len(), truncated), (1, false));
+        let gate = gate_table(&roots, APP, [400, 300], &table);
+        assert_eq!(gate.len(), MAX_ELEMENTS - 1);
+        assert!(gate.iter().all(|e| e.n.is_none()));
+        assert_eq!((gate[0].role.as_str(), &gate[0].title), (SECURE_ROLE, &None));
+        for (i, row) in gate[1..].iter().enumerate() {
+            assert_eq!(row.title, Some(i.to_string()));
+        }
     }
 
     #[test]
