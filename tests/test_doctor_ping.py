@@ -110,3 +110,16 @@ def test_only_selected_adapter_replaces_its_default(monkeypatch):
     assert cli._ping_specs(cfg) == ["claude:chosen", cli.DEFAULT_PING_MODELS["gemini"]]
     monkeypatch.delenv("TEST_A")
     assert cli._ping_specs(cfg) == [cli.DEFAULT_PING_MODELS["gemini"]]
+
+
+def test_a_start_up_line_prints_above_the_ping_result(doctor, monkeypatch):
+    """A provider with warm() reports its start-up on a line of its own
+    (public #3638); the ping result goes under it, lined up with the column."""
+    message = "start-up 3120 ms, not counted below\nok  first token 900 ms, total 1200 ms, reply 'ok'"
+    monkeypatch.setattr(cli, "_ping", AsyncMock(return_value=(True, message)))
+    _, output = doctor("--ping", "--ping-spec", "chatgpt:gpt-6-luna")
+    spec_line = next(line for line in output.splitlines() if "chatgpt:gpt-6-luna" in line)
+    result_line = output.splitlines()[output.splitlines().index(spec_line) + 1]
+    assert spec_line == f"  {'chatgpt:gpt-6-luna':<40} start-up 3120 ms, not counted below"
+    assert result_line == f"  {'':<40} ok  first token 900 ms, total 1200 ms, reply 'ok'"
+    assert "All good" in output
