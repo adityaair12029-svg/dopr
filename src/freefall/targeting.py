@@ -145,9 +145,7 @@ class TargetResolver:
             ),
         )
 
-    def _resolve_element(
-        self, action: Action, target: TargetRef, table_obs: Observation | None
-    ) -> TargetResolution:
+    def _resolve_element(self, action: Action, target: TargetRef, table_obs: Observation | None) -> TargetResolution:
         if target.element_id is None or target.element is None:
             return self._reject(target, "no_element", "element target has no element id or snapshot")
         if target.element.get("enabled") is False and action.verb not in _DISABLED_ALLOWED_VERBS:
@@ -178,16 +176,10 @@ class TargetResolver:
         get = getattr(table, "get", None)
         current = get(target.element_id) if callable(get) else None
         if not isinstance(current, dict):
-            return self._reject(
-                target, "stale_target", f"element #{target.element_id} is not in the current table"
-            )
+            return self._reject(target, "stale_target", f"element #{target.element_id} is not in the current table")
         if current.get("enabled") is False and action.verb not in _DISABLED_ALLOWED_VERBS:
             return self._reject(target, "disabled", f"element #{target.element_id} is disabled")
-        mismatched = [
-            field
-            for field in _ELEMENT_IDENTITY_FIELDS
-            if target.element.get(field) != current.get(field)
-        ]
+        mismatched = [field for field in _ELEMENT_IDENTITY_FIELDS if target.element.get(field) != current.get(field)]
         if mismatched:
             return self._reject(
                 target,
