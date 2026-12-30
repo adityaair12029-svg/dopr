@@ -39,8 +39,10 @@ pub fn decode(frame: &[u8]) -> Result<(MediaKind, f64, u32, &[u8]), String> {
         return Err("short media frame".into());
     }
     let kind = MediaKind::from_byte(frame[0]).ok_or("unknown media kind")?;
-    let ts = f64::from_be_bytes(frame[1..9].try_into().unwrap());
-    let seq = u32::from_be_bytes(frame[9..13].try_into().unwrap());
+    let ts_bytes: [u8; 8] = frame[1..9].try_into().map_err(|_| "short media frame".to_string())?;
+    let seq_bytes: [u8; 4] = frame[9..13].try_into().map_err(|_| "short media frame".to_string())?;
+    let ts = f64::from_be_bytes(ts_bytes);
+    let seq = u32::from_be_bytes(seq_bytes);
     if !ts.is_finite() || ts < 0.0 {
         return Err("invalid media timestamp".into());
     }

@@ -571,15 +571,15 @@ impl BrainEvent {
 }
 
 /// One client envelope as JSON text.
-pub fn encode(kind: &str, session: Option<&str>, ts: f64, id: u64, data: &impl Serialize) -> String {
+pub fn encode(kind: &str, session: Option<&str>, ts: f64, id: u64, data: &impl Serialize) -> Result<String, String> {
     let env = Envelope {
         kind: kind.to_string(),
         id: Some(format!("evt_{id:016x}")),
         session: session.map(str::to_string),
         ts,
-        data: serde_json::to_value(data).expect("payload serializes"),
+        data: serde_json::to_value(data).map_err(|e| format!("payload serialize: {e}"))?,
     };
-    serde_json::to_string(&env).expect("envelope serializes")
+    serde_json::to_string(&env).map_err(|e| format!("envelope serialize: {e}"))
 }
 
 #[cfg(test)]

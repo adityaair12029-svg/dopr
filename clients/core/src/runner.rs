@@ -40,6 +40,9 @@ pub struct Args {
     /// Send password manager windows as they are (`--show-password-managers`);
     /// by default every frame blacks them out.
     pub show_password_managers: bool,
+    /// Explicit interactive consent collected by the desktop companion UI
+    /// before launching a Drive-mode session.
+    pub drive_consented: bool,
 }
 
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -52,6 +55,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         seconds: 30,
         yes: false,
         show_password_managers: false,
+        drive_consented: false,
     };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -71,6 +75,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--fake" => a.fake = true,
             "--yes" => a.yes = true,
             "--show-password-managers" => a.show_password_managers = true,
+            "--drive-consented" => a.drive_consented = true,
             "--help" | "-h" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
@@ -83,7 +88,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     // (Client::poll_user before every command); drive points and keys
     // refused outside the target in Private mode (keys::require_on_target).
     // All are built and tested with fakes; none has run on Windows yet.
-    if a.mode == Mode::Drive {
+    if a.mode == Mode::Drive && !a.drive_consented {
         return Err("drive mode needs the app's consent flow, which this headless client does not have".into());
     }
     // Background acts only on a bound app, and only --private binds one: a full
@@ -280,6 +285,7 @@ pub fn run_with_output(
     cfg.owner_token = hooks.owner_token.clone().or_else(|| owner::from_env(&a.brain));
     let verified = cfg.owner_token.is_some();
     cfg.mode = a.mode;
+    cfg.drive_consent = a.drive_consented;
     cfg.hide_password_managers = !a.show_password_managers;
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
@@ -609,6 +615,10 @@ fn wait_for_task<T: Transport>(
 mod tests {
     use super::*;
 
+    fn encode(kind: &str, session: Option<&str>, ts: f64, id: u64, data: &impl serde::Serialize) -> String {
+        crate::protocol::encode(kind, session, ts, id, data).unwrap()
+    }
+
     #[test]
     fn log_lines_prefix_each_line_and_count_repeats() {
         // public #907: a hidden Private-mode target logs one refusal per
@@ -632,7 +642,7 @@ mod tests {
 
     #[test]
     fn a_session_with_an_owner_token_needs_the_brains_matching_proof() {
-        use crate::protocol::{encode, ev};
+        use crate::protocol::ev;
         use crate::transport::{Incoming, mem_pair};
         use serde_json::{Value, json};
 
@@ -679,7 +689,7 @@ mod tests {
 
     #[test]
     fn nothing_the_brain_sends_before_its_proof_is_acted_on() {
-        use crate::protocol::{encode, ev};
+        use crate::protocol::ev;
         use crate::transport::{Incoming, mem_pair};
         use serde_json::{Value, json};
 
@@ -753,7 +763,7 @@ mod tests {
     /// A WebSocket brain on a free loopback port that answers
     /// `session.created` with `created` and ends any task at once.
     fn stub_brain(created: serde_json::Value) -> (String, std::thread::JoinHandle<Received>) {
-        use crate::protocol::{encode, ev};
+        use crate::protocol::ev;
         use tungstenite::Message;
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -914,7 +924,7 @@ mod tests {
     /// when a pong takes longer than PONG_WITHIN. It answers like
     /// [`stub_brain`].
     fn ping_brain(created: serde_json::Value) -> (String, std::thread::JoinHandle<Pinged>) {
-        use crate::protocol::{encode, ev};
+        use crate::protocol::ev;
         use tungstenite::Message;
         use tungstenite::protocol::CloseFrame;
         use tungstenite::protocol::frame::coding::CloseCode;
@@ -1044,7 +1054,7 @@ mod tests {
         // The keepalive reads only hold what arrives: a command sent while
         // the question is open must not run (nor any element table go out)
         // when the user says no.
-        use crate::protocol::{encode, ev};
+        use crate::protocol::ev;
         use crate::transport::{Incoming, mem_pair};
         use serde_json::json;
 
@@ -1246,7 +1256,7 @@ mod tests {
 
     #[test]
     fn a_refused_request_ends_at_once_with_the_brains_words() {
-        use crate::protocol::{encode, ev};
+        use crate::protocol::ev;
         use crate::transport::mem_pair;
         use serde_json::json;
 
@@ -1332,7 +1342,7 @@ mod tests {
 
     #[test]
     fn refresh_only_while_the_task_is_pending() {
-        use crate::protocol::{encode, ev};
+        use crate::protocol::ev;
         use crate::transport::mem_pair;
         use serde_json::json;
 
@@ -1374,7 +1384,7 @@ mod tests {
 
     #[test]
     fn only_the_requests_own_task_ends_the_run() {
-        use crate::protocol::{encode, ev};
+        use crate::protocol::ev;
         use crate::transport::mem_pair;
         use serde_json::{Value, json};
 
@@ -1452,7 +1462,7 @@ mod tests {
     // or its timeout, so a second of idle time needs no wall-clock sleep.
     fn frame_times(mode: Mode, batches: &[(u64, &[&str])], done: u64) -> Vec<u128> {
         use crate::privacy::AxNode;
-        use crate::protocol::{encode, ev};
+        use crate::protocol::ev;
         use crate::transport::Incoming;
         use serde_json::json;
         use std::cell::Cell;
@@ -1787,6 +1797,12 @@ mod tests {
         );
         assert!(parse_args(&s(&["--text", "  "])).is_err());
         assert!(parse_args(&s(&["--mode", "drive"])).is_err());
+        assert_eq!(
+            parse_args(&s(&["--mode", "drive", "--drive-consented"]))
+                .unwrap()
+                .mode,
+            Mode::Drive
+        );
         assert!(
             parse_args(&s(&["--mode", "background"]))
                 .unwrap_err()

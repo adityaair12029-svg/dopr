@@ -82,7 +82,8 @@ impl Gate {
         if let Some(dir) = path.parent() {
             create_private_dir(dir).map_err(|e| format!("cannot keep the consent in {}: {e}", dir.display()))?;
         }
-        let text = serde_json::to_string_pretty(&Stored { accepted }).expect("a set of strings serializes");
+        let text = serde_json::to_string_pretty(&Stored { accepted })
+            .map_err(|e| format!("cannot keep the consent in {}: {e}", path.display()))?;
         std::fs::write(path, text).map_err(|e| format!("cannot keep the consent in {}: {e}", path.display()))
     }
 

@@ -377,7 +377,7 @@ impl<T: Transport> Client<T> {
 
     fn send(&mut self, kind: &str, data: &impl Serialize) -> Result<(), String> {
         self.ids += 1;
-        let text = encode(kind, self.session.as_deref(), self.now(), self.ids, data);
+        let text = encode(kind, self.session.as_deref(), self.now(), self.ids, data)?;
         self.t.send_text(text)
     }
 
@@ -841,7 +841,8 @@ impl<T: Transport> Client<T> {
         }
         match line {
             Line::Click { x, y, .. } | Line::Double { x, y } => {
-                self.clicked = Some(((x, y), mapping.expect("click requires a frame mapping")));
+                let map = mapping.ok_or_else(|| "no_frame_mapping".to_string())?;
+                self.clicked = Some(((x, y), map));
                 self.secure_focus = false;
             }
             _ => {}
@@ -1277,7 +1278,7 @@ mod tests {
     fn created(brain: &mut crate::transport::MemTransport) {
         let body = json!({"session": "s_1", "brain": "test"});
         brain
-            .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &body))
+            .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &body).unwrap())
             .unwrap();
     }
 
