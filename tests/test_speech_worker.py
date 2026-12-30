@@ -109,6 +109,8 @@ def free_port():
 @pytest.fixture
 def fresh(monkeypatch):
     monkeypatch.setattr(speech, "_model", None)
+    monkeypatch.setattr(speech, "_loaded_files", None)
+    monkeypatch.setattr(speech, "_file_state", lambda _: ())
     monkeypatch.setattr(speech, "_isolate", False, raising=False)  # main before the fix has none
     monkeypatch.setattr(speech, "problem", lambda spec: None)
     yield

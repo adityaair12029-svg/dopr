@@ -262,18 +262,29 @@ def downloaded(exclude: str = "") -> str | None:
     return None
 
 
-def installed(spec: str) -> bool:
-    """Sizes only: the hashes were checked when the files were written."""
+_FileState = tuple[tuple[Path, int, int, int, int], ...]
+
+
+def _file_state(spec: str) -> _FileState | None:
+    """Identify the installed files without rehashing the weights for each utterance."""
     folder = model_dir(spec)
+    files = []
     for name, (_, size, _) in MODELS[spec].files.items():
         # A concurrent removal can race separate checks for type and size.
+        path = folder / name
         try:
-            info = (folder / name).stat()
+            info = path.stat()
         except OSError:
-            return False
+            return None
         if not stat.S_ISREG(info.st_mode) or info.st_size != size:
-            return False
-    return True
+            return None
+        files.append((path, info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns))
+    return tuple(files)
+
+
+def installed(spec: str) -> bool:
+    """Sizes only: the hashes were checked when the files were written."""
+    return _file_state(spec) is not None
 
 
 def _verified_file(path: Path, size: int, sha: str) -> bool:
@@ -525,6 +536,7 @@ class Model:
 
 
 _model: Model | SpeechWorker | None = None
+_loaded_files: _FileState | None = None
 _lock = threading.Lock()  # one load, and one utterance at a time
 _isolate = False  # set by preload: only the long-lived server needs the helper
 WORKER_FAILED = "On-device speech stopped. Please repeat."
@@ -557,8 +569,9 @@ def wants_worker() -> bool:
 
 
 def _unload() -> None:
-    global _model
+    global _model, _loaded_files
     old, _model = _model, None
+    _loaded_files = None
     if isinstance(old, SpeechWorker):
         old.close()
 
@@ -573,23 +586,40 @@ def _load(spec: str):
     return Model(spec)
 
 
+def _check_loaded_files(spec: str) -> None:
+    # An installer in another process can replace files while we hold the lock.
+    if _file_state(spec) != _loaded_files:
+        _unload()
+        raise LocalSpeechError("Speech model changed. Try again.")
+
+
 def _run(spec: str, pcm: bytes | None, rate: int = RATE, language_hint: str = "") -> str:
-    global _model
+    global _model, _loaded_files
     with _lock:
+        state = _file_state(spec)
+        if _model is not None and _model.spec == spec and state != _loaded_files:
+            _unload()
         if _model is None or _model.spec != spec:
             if why := problem(spec):
                 raise LocalSpeechError(why)
+            if state is None:
+                raise LocalSpeechError("Speech model changed. Try again.")
             _unload()  # free the other one first
             _model = _load(spec)
+            _loaded_files = state
+            _check_loaded_files(spec)
         if pcm is None:
             return ""
         if isinstance(_model, SpeechWorker):
             try:
-                return _model.transcribe(pcm, rate, language_hint)
+                text = _model.transcribe(pcm, rate, language_hint)
             except (OSError, EOFError, ValueError):
                 _unload()  # never read this request's late reply as the next one's
                 raise LocalSpeechError(WORKER_FAILED) from None
-        return _model.transcribe(pcm, rate, language_hint)
+        else:
+            text = _model.transcribe(pcm, rate, language_hint)
+        _check_loaded_files(spec)
+        return text
 
 
 def preload(spec: str) -> None:

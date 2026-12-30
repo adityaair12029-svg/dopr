@@ -426,6 +426,118 @@ def test_install_closes_its_download_client_on_failure(files, monkeypatch):
     assert not local_speech.installed(SPEC)
 
 
+@pytest.fixture
+def recognizer(files, monkeypatch):
+    """A stand-in recognizer that snapshots the vocabulary once at load time."""
+    monkeypatch.setattr(local_speech, "python_supported", lambda: True)
+    monkeypatch.setattr(local_speech, "runtime_available", lambda: True)
+    monkeypatch.setattr(local_speech, "_model", None)
+    monkeypatch.setattr(local_speech, "_loaded_files", None, raising=False)
+    monkeypatch.setattr(local_speech, "_isolate", False)
+    with web(files) as client:
+        folder = local_speech.install(SPEC, http=client)
+    loads = []
+
+    class Recognizer:
+        def __init__(self, spec):
+            self.spec = spec
+            self.word = (local_speech.model_dir(spec) / "vocab.txt").read_text()
+            loads.append(self.word)
+
+        def transcribe(self, *args):
+            return self.word
+
+    monkeypatch.setattr(local_speech, "Model", Recognizer)
+    return folder / "vocab.txt", loads
+
+
+def test_warm_speech_model_follows_repair_removal_and_reinstall(recognizer, files):
+    vocabulary, loads = recognizer
+    vocabulary.write_bytes(b"edit title")
+    stt = make_stt(SPEC, Config())
+
+    async def run():
+        await stt.warm()
+        assert await stt.transcribe(b"audio", 24000) == "edit title"
+        assert len(loads) == 1
+        with web(files) as client:
+            local_speech.install(SPEC, http=client)
+        assert await stt.transcribe(b"audio", 24000) == "b" * 10
+        assert len(loads) == 2
+        local_speech.remove(SPEC)
+        with pytest.raises(local_speech.LocalSpeechError, match="not downloaded"):
+            await stt.transcribe(b"audio", 24000)
+        with web(files) as client:
+            local_speech.install(SPEC, http=client)
+        assert await stt.transcribe(b"audio", 24000) == "b" * 10
+        assert len(loads) == 3
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("phase", ["load", "recognition"])
+def test_speech_discards_results_when_files_change_mid_request(recognizer, monkeypatch, phase):
+    vocabulary, loads = recognizer
+    replacement = vocabulary.with_suffix(".new")
+    replacement.write_bytes(b"read title")
+    # Preserve the size and modification time, just as a restored copy can.
+    stamp = vocabulary.stat().st_mtime_ns
+    os.utime(replacement, ns=(stamp, stamp))
+    heard = []
+
+    class ReplacingModel(local_speech.Model):
+        def __init__(self, spec):
+            super().__init__(spec)
+            if phase == "load" and replacement.exists():
+                replacement.replace(vocabulary)
+
+        def transcribe(self, *args):
+            heard.append(self.word)
+            if phase == "recognition" and replacement.exists():
+                replacement.replace(vocabulary)
+            return self.word
+
+    monkeypatch.setattr(local_speech, "Model", ReplacingModel)
+    with pytest.raises(local_speech.LocalSpeechError):
+        local_speech._run(SPEC, b"audio")
+    assert len(heard) == int(phase == "recognition")
+    assert local_speech._run(SPEC, b"audio") == "read title"
+    assert len(loads) == 2
+
+
+def test_repair_and_removal_close_the_previous_speech_worker(recognizer, monkeypatch):
+    vocabulary, _ = recognizer
+    closed = []
+
+    class Worker(local_speech.Model):
+        def __init__(self, spec, root):
+            super().__init__(spec)
+
+        def close(self):
+            closed.append(self.word)
+
+    monkeypatch.setattr(local_speech, "_isolate", True)
+    monkeypatch.setattr(local_speech, "SpeechWorker", Worker)
+    local_speech._run(SPEC, None)
+    repaired = vocabulary.with_suffix(".new")
+    repaired.write_bytes(b"read title")
+    repaired.replace(vocabulary)
+    assert local_speech._run(SPEC, b"audio") == "read title"
+    assert closed == ["b" * 10]
+    local_speech.remove(SPEC)
+    with pytest.raises(local_speech.LocalSpeechError, match="not downloaded"):
+        local_speech._run(SPEC, b"audio")
+    assert closed == ["b" * 10, "read title"]
+
+
+def test_removing_a_file_invalidates_a_warm_model(recognizer):
+    vocabulary, _ = recognizer
+    local_speech._run(SPEC, None)
+    vocabulary.unlink()
+    with pytest.raises(local_speech.LocalSpeechError, match="not downloaded"):
+        local_speech._run(SPEC, b"audio")
+
+
 def test_speech_model_command(files, monkeypatch, capsys):
     monkeypatch.setattr(local_speech, "python_supported", lambda: True)
     monkeypatch.setattr(local_speech, "runtime_available", lambda: True)

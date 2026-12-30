@@ -31,7 +31,9 @@ def runtime(monkeypatch):
     monkeypatch.setitem(sys.modules, "onnx_asr", asr)
     monkeypatch.setitem(sys.modules, "onnxruntime", MagicMock())
     monkeypatch.setattr(local_speech, "_model", None)
+    monkeypatch.setattr(local_speech, "_loaded_files", None)
     monkeypatch.setattr(local_speech, "problem", lambda _: None)
+    monkeypatch.setattr(local_speech, "_file_state", lambda _: ())
     monkeypatch.setenv("FREEFALL_SPEECH_LANGUAGE", "en")
     return asr
 
