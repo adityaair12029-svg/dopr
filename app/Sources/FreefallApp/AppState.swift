@@ -1441,6 +1441,21 @@ final class AppState: ObservableObject {
         s.closeCommandBox = { [weak self] in self?.closeCommandBox() }
     }
 
+    /// Replay switches to Dry-run, and a mode change closes the session,
+    /// which stops its running and queued tasks and would send a request
+    /// still waiting for the brain as a dry run (public #3244).
+    var replayWouldStopWork: Bool {
+        mode != .dryRun && (!pendingText.isEmpty || tasks.contains { $0.state == "active" || $0.state == "queued" })
+    }
+
+    /// History's "Replay in Dry-run". Checked again here: work may have
+    /// started since the button was drawn.
+    func replayInDryRun(_ title: String) {
+        guard !replayWouldStopWork else { return }
+        chooseMode(.dryRun)
+        ask(title, replay: true)  // never remembered: the title may be model text
+    }
+
     /// `replay`: History's "Replay in Dry-run". The title may have been written
     /// by the model or the Live model, so the brain starts it as a model task
     /// (origin "model") and it never becomes a remembered task or preference.

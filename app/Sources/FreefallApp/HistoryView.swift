@@ -97,16 +97,18 @@ struct HistoryView: View {
                     }
                 }
                 HStack(spacing: 8) {
-                    Button("Replay in Dry-run") {
-                        state.chooseMode(.dryRun)
-                        state.ask(t.title, replay: true)  // never remembered: the title may be model text
-                    }.buttonStyle(SecondaryButton())
+                    Button("Replay in Dry-run") { state.replayInDryRun(t.title) }
+                        .buttonStyle(SecondaryButton())
                         // A typing request saved as its length: nothing to replay.
-                        .disabled(t.titleIsRedacted)
+                        .disabled(t.titleIsRedacted || state.replayWouldStopWork)
                     Button("Copy log") {
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(Self.copyLog(t), forType: .string)
                     }.buttonStyle(SecondaryButton())
+                }
+                if state.replayWouldStopWork {
+                    Text("Replay would stop your current tasks. Wait for them to finish, or stop them first.")
+                        .font(T.caption).foregroundStyle(P.ink2)
                 }
             }
             .padding(20)
