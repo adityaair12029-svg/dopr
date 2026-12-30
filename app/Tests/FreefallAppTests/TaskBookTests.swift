@@ -518,3 +518,32 @@ func aRefusedBulletOrCallTypingLineKeepsItsReason(line: String, prefix: String) 
     TaskBook.update(TaskUpdated(taskID: "1", state: "done", title: "search YouTube"), session: "s_b", mode: "background", in: &s.tasks)
     #expect(s.current == nil)
 }
+
+@Test func aQuestionSurvivesHistoryAndClearsOnResolution() throws {
+    let event = try Envelope.decode(#"{"id":"e","ts":1,"type":"task.updated","data":{"task_id":3,"state":"done","title":"Draft","outcome":"needs_input","notes":["Which folder?"]}}"#)
+    var t = try event.payload(TaskUpdated.self)
+    var tasks: [TaskRecord] = []
+    TaskBook.update(t, session: "a", mode: "drive", in: &tasks)
+    let saved = try JSONEncoder().encode(tasks)
+    tasks = try JSONDecoder().decode([TaskRecord].self, from: saved)
+    #expect(tasks[0].historyStatus.glyph == .waiting && tasks[0].notes.last == "Which folder?")
+    #expect(tasks[0].historyStatus.label == "Needs input")  // also what VoiceOver reads
+    #expect(tasks[0].ended != nil)  // no task is running while the user answers
+
+    // Identical title, state and question mark. Only the outcome changed.
+    t.outcome = "completed"
+    TaskBook.update(t, session: "a", mode: "drive", in: &tasks)
+    #expect(tasks.count == 1 && tasks[0].historyStatus.glyph == .done)
+    t.outcome = "needs_input"
+    TaskBook.update(t, session: "a", mode: "drive", in: &tasks)
+    #expect(tasks[0].historyStatus.glyph == .waiting)
+    t.state = "active"
+    TaskBook.update(t, session: "a", mode: "drive", in: &tasks)
+    #expect(tasks[0].historyStatus.glyph == .active && tasks[0].needsInput == false)
+}
+
+@Test func olderHistoryStillLoadsAsCompleted() throws {
+    let data = Data(#"{"id":"old","title":"Draft","state":"done","started":0,"mode":"drive","steps":[],"notes":["Which folder?"]}"#.utf8)
+    let task = try JSONDecoder().decode(TaskRecord.self, from: data)
+    #expect(task.needsInput == nil && task.historyStatus.glyph == .done)
+}

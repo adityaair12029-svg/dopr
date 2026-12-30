@@ -39,12 +39,13 @@ struct TaskRecord: Identifiable, Codable, Equatable {
     var steps: [Step] = []
     var duration: Double { (ended ?? Date()).timeIntervalSince(started) }
     var landed: Bool { state == "done" }
+    var needsInput: Bool?  // absent in older history
 
     var historyStatus: (glyph: Step.Status, label: String) {
         switch state {
         case "active": return (.active, "In progress")
         case "queued": return (.todo, "Queued")
-        case "done": return (.done, "Completed")
+        case "done": return needsInput == true ? (.waiting, "Needs input") : (.done, "Completed")
         case "stopped": return (.failed, "Stopped")
         case "interrupted": return (.failed, "Interrupted")
         default: return (.todo, "Unknown status")
@@ -74,12 +75,13 @@ enum TaskBook {
         if let i = tasks.firstIndex(where: { $0.run == key }) {
             tasks[i].state = t.state
             tasks[i].title = t.title
+            tasks[i].needsInput = t.needsInput
             if let n = t.notes { tasks[i].notes = n }
             if t.state == "done" || t.state == "stopped" { tasks[i].ended = tasks[i].ended ?? now }
         } else {
             let ended: Date? = t.state == "done" || t.state == "stopped" ? now : nil
             tasks.insert(TaskRecord(id: UUID().uuidString, run: key, title: t.title, state: t.state, started: now, ended: ended,
-                                    mode: mode, notes: t.notes ?? []), at: 0)
+                                    mode: mode, notes: t.notes ?? [], needsInput: t.needsInput), at: 0)
         }
         tasks = retainingHistory(tasks, session: session)
     }
