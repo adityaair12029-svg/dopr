@@ -4,6 +4,7 @@ import FreefallCore
 import Testing
 @testable import FreefallApp
 @testable import FreefallClient
+@testable import FreefallCore
 
 /// An AppState with throwaway settings, memory and History, like `onboardingState()`
 /// but safe for tests that record tasks or remember them.
@@ -73,6 +74,38 @@ private func shortcutState() -> (state: AppState, directory: URL, keychainServic
     // Shortcut-started tasks are user tasks and stay in memory (in the temp directory only).
     #expect(state.rememberedTaskIDs.contains("7"))
     #expect(MemoryStore(directory: dir).contents.tasks.contains { $0.text == "summarize unread emails" })
+    // History's redacted copy keeps the source tag.
+    let saved = try #require(HistoryStore.encoded(state.tasks, session: state.brainSession))
+    #expect(try JSONDecoder().decode([TaskRecord].self, from: saved).first?.source == "Shortcut")
+}
+
+@MainActor
+@Test func brainReportedRecipientRefusesInFlightShortcutAndDropsItsQueuedRequest() {
+    let (state, dir, savedKeychain) = shortcutState()
+    defer {
+        KeychainStore.service = savedKeychain
+        try? FileManager.default.removeItem(at: dir)
+    }
+    var cfg = SessionConfig()
+    cfg.mode = .dryRun
+    cfg.captureEnabled = false
+    cfg.inputTap = false
+    let session = ClientSession(config: cfg)
+    state.session = session
+    state.status = .connecting
+    state.wire(session)
+    state.shortcutBusy = true
+    state.shortcutRequest = "open Mail"
+    state.pendingText = [PendingText(text: "open Mail"), PendingText(text: "typed by the user")]
+    var disclosures = 0
+    state.showDisclosure = { disclosures += 1 }
+    session.events.connected(SessionCreated(session: "s-other", provider: "anthropic:claude-sonnet-4-5",
+                                            decider: nil, stt: "off", voice_local: true))
+    #expect(state.shortcutResult?.contains("accept the first-run disclosure") == true)
+    #expect(state.pendingText == [PendingText(text: "typed by the user")])
+    #expect(disclosures == 1 && state.needsDisclosure)
+    #expect(state.session == nil && state.status == .off)
+    state.shortcutBusy = false
 }
 
 @MainActor
