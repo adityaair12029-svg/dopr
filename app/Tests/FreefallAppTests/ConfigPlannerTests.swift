@@ -46,6 +46,20 @@ private func configState(_ configText: String?) throws -> (AppState, URL, UserDe
     #expect(planner.recipient == "OpenRouter (Anthropic model)")
 }
 
+@Test func configPlannerOllamaCloudModelLeavesTheMac() {
+    let plan = BrainLaunch.resolveConfigText("provider = \"ollama:gemma4:cloud\"\n", path: "/tmp/config.toml")
+    #expect(plan.planner?.recipient == "Ollama's cloud (gemma4:cloud)")
+    #expect(Disclosure.recipients(provider: "config.toml", model: "", liveProvider: nil,
+                                  openAIKey: false, configPlan: plan) == ["Ollama's cloud (gemma4:cloud)"])
+    #expect(Disclosure.notesRecipient(provider: "config.toml", model: "", localBaseURL: nil, configPlan: plan)
+        == "Ollama's cloud (gemma4:cloud)")
+    #expect(Disclosure.plannerModelLine(provider: "config.toml", model: "", configPlan: plan)
+        == "Model: gemma4:cloud via Ollama's cloud (gemma4:cloud).")
+    let missing = BrainLaunch.ConfigPlan.missing(path: "/tmp/config.toml")
+    #expect(Disclosure.plannerModelLine(provider: "config.toml", model: "", configPlan: missing)
+        == "Model: from config.toml (not configured yet).")
+}
+
 @Test func configPlannerRejectsBareAndMixedCRLineEndings() {
     for text in [
         "provider = 'ollama:demo-model'\r",

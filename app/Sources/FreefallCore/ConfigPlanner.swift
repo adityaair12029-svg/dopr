@@ -32,6 +32,7 @@ extension BrainLaunch {
         public var recipient: String? {
             let v = vendor.lowercased()
             if v == "fake" { return nil }
+            if v == "ollama", Disclosure.isOllamaCloud(model) { return Disclosure.ollamaCloud(model) }
             if ["ollama", "lmstudio", "vllm"].contains(v), isLoopbackGateway {
                 return nil // a local model server: the model stays on this Mac
             }
