@@ -345,7 +345,7 @@ import Testing
         #expect(!recipients.isEmpty)
         #expect(Disclosure.firstRun(provider: "config.toml", model: "", liveProvider: "gemini-live:x",
                                     liveOn: false, openAIKey: false, configPlan: plan)
-            .contains("to the gateway at http://127.0.0.1:3425/agent/freefall/v1,"))
+            .contains("to the gateway at http://127.0.0.1:3425/agent/freefall/v1 so it can work across apps."))
         #expect(Disclosure.notesRecipient(provider: "config.toml", model: "", localBaseURL: nil, configPlan: plan)
             == "the gateway at http://127.0.0.1:3425/agent/freefall/v1")
         // Missing/invalid config is not described as local.
