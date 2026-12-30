@@ -46,6 +46,7 @@ import shlex
 import struct
 import subprocess
 import sys
+import threading
 import time
 from collections import deque
 from glob import glob
@@ -864,6 +865,7 @@ def mcp_server_names(codex: str, run: Callable[..., Any] = _run, flags: Sequence
 
 _LAUNCH_CACHE: dict[tuple[Any, ...], list[str]] = {}
 _LAUNCH_CACHE_MAX = 16
+_LAUNCH_LOCK = threading.Lock()
 
 
 def _launch_config_paths() -> list[Path]:
@@ -902,10 +904,11 @@ def launch_argv(codex: str, run: Callable[..., Any] | None = None) -> list[str]:
     runner = _run if run is None else run
     cache_key = _launch_cache_key(codex) if run is None else None
     if cache_key is not None:
-        cached = _LAUNCH_CACHE.pop(cache_key, None)
-        if cached is not None:
-            _LAUNCH_CACHE[cache_key] = cached
-            return list(cached)
+        with _LAUNCH_LOCK:
+            cached = _LAUNCH_CACHE.pop(cache_key, None)
+            if cached is not None:
+                _LAUNCH_CACHE[cache_key] = cached
+                return list(cached)
     features = available_features(codex, runner)
     missing = [f for f in REQUIRED_DISABLED if f not in features]
     if missing:
@@ -926,9 +929,10 @@ def launch_argv(codex: str, run: Callable[..., Any] | None = None) -> list[str]:
             )
         argv += ["-c", f"mcp_servers.{name}.enabled=false"]
     if cache_key is not None:
-        _LAUNCH_CACHE[cache_key] = list(argv)
-        while len(_LAUNCH_CACHE) > _LAUNCH_CACHE_MAX:
-            _LAUNCH_CACHE.pop(next(iter(_LAUNCH_CACHE)))
+        with _LAUNCH_LOCK:
+            _LAUNCH_CACHE[cache_key] = list(argv)
+            while len(_LAUNCH_CACHE) > _LAUNCH_CACHE_MAX:
+                _LAUNCH_CACHE.pop(next(iter(_LAUNCH_CACHE)))
     return argv
 
 
@@ -1239,7 +1243,7 @@ async def shared_client(
         if client is not None and not client.closed and client.loop is loop:
             try:
                 await verify_no_mcp(client, disabled_mcp_servers(argv))
-            except BaseException:
+            except Exception:
                 _CLIENTS.pop(key, None)
                 await client.close()
                 raise
