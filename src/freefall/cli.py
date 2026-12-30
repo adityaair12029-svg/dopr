@@ -335,14 +335,66 @@ def _ping_specs(cfg: Config) -> list[str]:
 # A ping waits this long for each piece of the reply, not the 60 s read
 # timeout of a real request: a dead or stalled provider should fail doctor fast.
 PING_TIMEOUT_S = 5.0
+# A provider with warm() (the ChatGPT plan's Codex app-server) starts first,
+# within this limit of its own: its start-up used to count against the
+# first-token limit above, so working models failed the ping (public #3638).
+WARM_TIMEOUT_S = 30.0
 
 
 async def _ping(spec: str, cfg: Config) -> tuple[bool, str]:
+    """One tiny request. The message is one line, or for a provider with
+    warm() two: its start-up time, then the ping as before."""
     from .providers import get_provider
-    from .providers.base import Message
 
     try:
         p = get_provider(spec, cfg)
+        warm = getattr(p, "warm", None)
+        if warm is None:
+            return await _ping_stream(p)
+        try:
+            return await _warm_then_ping(warm, p)
+        finally:
+            await _stop_app_servers()
+    except Exception as exc:
+        # Scrubbed before it is cut (describe_error): a URL token or key in the error never prints.
+        return False, f"FAIL {describe_error(exc, 160)}"
+
+
+async def _warm_then_ping(warm, p) -> tuple[bool, str]:
+    """Start-up first, timed and reported apart; a start-up that fails or
+    takes too long says so, instead of looking like a model with no answer."""
+    w0 = time.perf_counter()
+    try:
+        async with asyncio.timeout(WARM_TIMEOUT_S):
+            await warm()
+    except TimeoutError:
+        return False, f"FAIL start-up took over {WARM_TIMEOUT_S:g} s, before the ping"
+    except Exception as exc:
+        return False, f"FAIL start-up: {describe_error(exc, 160)}"
+    started = f"start-up {(time.perf_counter() - w0) * 1000:.0f} ms, not counted below"
+    ok, message = await _ping_stream(p)
+    return ok, f"{started}\n{message}"
+
+
+async def _stop_app_servers() -> None:
+    """Stops the app-server a ping started (Codex, the one provider with
+    warm()), so doctor and bench leave nothing running. Only these commands
+    ping, so every app-server the process holds is the ping's. Bounded: a
+    process that will not stop must not hang doctor."""
+    from .providers import chatgpt
+
+    try:
+        async with asyncio.timeout(PING_TIMEOUT_S):
+            await chatgpt.close_all()
+    except TimeoutError:
+        pass
+
+
+async def _ping_stream(p) -> tuple[bool, str]:
+    """The ping itself: the first chunk within PING_TIMEOUT_S, then each next one."""
+    from .providers.base import Message
+
+    try:
         t0 = time.perf_counter()
         first = None
         text = ""
@@ -1031,7 +1083,10 @@ def cmd_doctor(args) -> int:
         specs = args.ping_spec or _ping_specs(cfg)
         for spec in specs:
             ok, message = asyncio.run(_ping(spec, cfg))
-            print(f"  {spec:<40} {message}")
+            first, *more = message.split("\n")  # a start-up line comes first (_ping)
+            print(f"  {spec:<40} {first}")
+            for line in more:
+                print(f"  {'':<40} {line}")
             if not ok:
                 failed_pings.append(spec)
     point_line, point_fix = pointer_check(cfg)
@@ -1749,7 +1804,10 @@ def cmd_bench(args) -> int:
     if args.provider:
         for _ in range(args.provider_n):
             _, message = asyncio.run(_ping(args.provider, cfg))
-            print(f"{args.provider}: {message}")
+            first, *more = message.split("\n")  # a start-up line comes first (_ping)
+            print(f"{args.provider}: {first}")
+            for line in more:
+                print(" " * (len(args.provider) + 2) + line)
     return 0
 
 
