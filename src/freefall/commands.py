@@ -42,6 +42,7 @@ from typing import Any, Union
 
 from . import draw
 from .act.keys import MODIFIERS, normalize_key, parse_combo
+from .kernel import Action
 from .open_links import link_error
 from .typed_text import remember as remember_typed
 
@@ -234,6 +235,20 @@ class Command:
     # A trailing `# ...` or `// ...` comment cut from the line (_drop_comment).
     # Never sent to the client; the gate's risk question shows it after `raw`.
     comment: str | None = None
+    # Typed view of this line for the execution kernel. Rebuilt by dataclass
+    # replacement (for example after grid conversion), never sent on the wire.
+    action: Action = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        self.action = Action.from_parts(
+            self.verb,
+            self.args,
+            self.raw,
+            self.index,
+            mutating=self.verb in MUTATING,
+            source=self.source,
+            comment=self.comment,
+        )
 
     def summary(self) -> str:
         return self.raw

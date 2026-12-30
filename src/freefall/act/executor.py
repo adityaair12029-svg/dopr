@@ -10,7 +10,17 @@ from typing import Any, Callable
 
 from ..clock import SessionClock
 from ..commands import ELEMENT_VERBS, Command
+from ..kernel import (
+    Action,
+    Evidence,
+    EvidenceKind,
+    EvidenceStatus,
+    Observation,
+    TargetRef,
+    TargetResolution,
+)
 from ..safety.killswitch import KillSwitch
+from ..targeting import TargetResolver
 from ..types import Frame
 from .events import HeldState, OSEvent, plan_events, release_all
 from .keys import KEY_CODES
@@ -63,6 +73,11 @@ class ExecResult:
     # A remote client's refusal: its observed.detail, at most 200 characters
     # (untrusted text, read only by the brain to tell refusals apart).
     refusal_detail: str | None = None
+    # Typed target and evidence from the execution kernel.
+    action: Action | None = None
+    target: TargetRef | None = None
+    resolution: TargetResolution | None = None
+    evidence: list[Evidence] = field(default_factory=list)
 
 
 MAX_COPIED_CHARS = 500
@@ -91,9 +106,15 @@ class Executor:
         self.pointer: tuple[float, float] | None = None
         self.pressed_at: tuple[float, float] | None = None
         self.release_errors: list[str] = []
+        self.target_resolver = TargetResolver()
 
     async def execute(self, cmd: Command, frame: Frame | None) -> ExecResult:
-        res = ExecResult(cmd)
+        action = cmd.action
+        res = ExecResult(cmd, action=action, target=action.target)
+        observations = [Observation.screen(frame)] if frame is not None else []
+        resolution = self.target_resolver.resolve(action, observations)
+        res.resolution = resolution
+        res.evidence = list(resolution.evidence)
         if cmd.verb in ELEMENT_VERBS:
             # Only a client that sent the element table can act on its ids.
             res.error = "element commands need a client with an element table"
@@ -107,6 +128,10 @@ class Executor:
             return res
         if cmd.verb not in INPUT_VERBS:
             res.posted_t = self.clock.now()
+            return res
+        if resolution.rejected:
+            detail = f": {resolution.detail}" if resolution.detail else ""
+            res.error = f"{resolution.reason or 'target rejected'}{detail}"
             return res
         limit = getattr(self.backend, "max_type_chars", None)
         if cmd.verb == "type" and limit is not None:
@@ -122,7 +147,18 @@ class Executor:
             res.events = plan_events(cmd, mapping, deepcopy(self.held))
         except Exception as exc:
             res.error = str(exc)
+            res.evidence.append(
+                Evidence(EvidenceKind.EXECUTION, EvidenceStatus.CONTRADICTED, "events_planned", str(exc))
+            )
             return res
+        res.evidence.append(
+            Evidence(
+                EvidenceKind.EXECUTION,
+                EvidenceStatus.VERIFIED,
+                "events_planned",
+                f"{len(res.events)} event(s)",
+            )
+        )
         try:
             await self._post_events(res)
         except BaseException:
