@@ -15,6 +15,7 @@ import os
 import time
 import uuid
 from codecs import BOM_UTF8
+from collections import Counter
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -97,6 +98,33 @@ def iter_run(path: str | Path) -> Iterator[dict[str, Any]]:
             if not isinstance(record, dict) or not isinstance(record.get("type"), str):
                 raise RunRecordError(lineno, "expected an event object with a string type")
             yield record
+
+
+def run_outcomes(path: Path) -> str:
+    """Summarize recorded endings without echoing arbitrary log content."""
+    known = {
+        "done",
+        "asked",
+        "unverified",
+        "max_turns",
+        "timeout",
+        "stopped",
+        "stuck",
+        "error",
+        "not_in_front",
+        "no_change",
+        "unchecked",
+    }
+    counts: Counter[str] = Counter()
+    seen = False
+    for event in iter_run(path):
+        seen = True
+        if event["type"] == "run_done":
+            status = event.get("status")
+            counts[status if isinstance(status, str) and status in known else "other"] += 1
+    if not counts:
+        return "no recorded outcome" if seen else "empty"
+    return " ".join(f"{key}={count}" for key, count in sorted(counts.items()))
 
 
 def read_run(path: str | Path) -> list[dict[str, Any]]:

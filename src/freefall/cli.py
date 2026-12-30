@@ -1661,7 +1661,7 @@ def cmd_replay(args) -> int:
         args.run = load_config().runs_dir
 
     from .clock import ActionTiming, timing_header
-    from .telemetry import RunRecordError, iter_run
+    from .telemetry import RunRecordError, iter_run, run_outcomes
 
     def emit(text: str, *, file: TextIO = sys.stdout) -> None:
         # Redirected Windows streams may use a code page that can't represent the log.
@@ -1675,16 +1675,42 @@ def cmd_replay(args) -> int:
     if path.exists() and not path.is_dir() and not path.is_file():
         emit(f"cannot replay {path}: not a regular file", file=sys.stderr)
         return 1
+    if args.list_runs and not path.is_dir():
+        emit("replay --list needs a run directory", file=sys.stderr)
+        return 1
     if path.is_dir():
-        latest = max(
-            (entry for entry in path.glob("*.jsonl") if entry.is_file()),
-            key=lambda entry: (entry.stat().st_mtime_ns, entry.name),
-            default=None,
-        )
-        if latest is None:
+        logs = (entry for entry in path.glob("*.jsonl") if entry.is_file())
+
+        def recency(entry: Path) -> tuple[int, str]:
+            return entry.stat().st_mtime_ns, entry.name
+
+        try:
+            if args.list_runs:
+                ordered = sorted(logs, key=recency, reverse=True)
+            else:
+                latest = max(logs, key=recency, default=None)
+                ordered = [latest] if latest else []
+        except OSError as exc:
+            emit(f"cannot list {path}: {exc.strerror}", file=sys.stderr)
+            return 1
+        if not ordered:
             emit(f"no runs in {path}")
             return 1
-        path = latest
+        if args.list_runs:
+            failed = False
+            for entry in ordered:
+                try:
+                    summary = run_outcomes(entry)
+                except RunRecordError as exc:
+                    summary = "incomplete" if exc.unterminated else "invalid"
+                    failed = True
+                except OSError:
+                    summary = "unreadable"
+                    failed = True
+                name = entry.name if entry.name.isprintable() else ascii(entry.name)
+                emit(f"{name}  {summary}")
+            return int(failed)
+        path = ordered[0]
     events = []
     timings = []
     seen = False
@@ -1717,6 +1743,9 @@ def cmd_replay(args) -> int:
         )
     except OSError as exc:
         emit(f"cannot replay {path}: {exc.strerror}", file=sys.stderr)
+        return 1
+    if not seen:
+        emit(f"cannot replay {path}: no events recorded. Use replay --list on the run directory.", file=sys.stderr)
         return 1
     emit(f"replay {path}")
     for line in events:
@@ -1907,6 +1936,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     rp = sub.add_parser("replay", help="print a recorded run (JSONL) with its timing table")
     rp.add_argument("run", nargs="?", help="run file or directory (default: latest log in the configured runs_dir)")
+    rp.add_argument(
+        "--list",
+        dest="list_runs",
+        action="store_true",
+        help="list run filenames and outcome counts without replaying text",
+    )
     rp.set_defaults(func=cmd_replay)
 
     b = sub.add_parser("bench", help="measure capture and provider latency, or Live mode vs the planner (bench live)")

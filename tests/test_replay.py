@@ -46,6 +46,82 @@ def test_replay_selects_latest_app_session_by_modification_time(tmp_path, capsys
     assert "new run" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("contents", [b"", b" \n\r\n", b"\xef\xbb\xbf\n"])
+def test_replay_reports_empty_log_without_opening_an_older_session(tmp_path, capsys, contents):
+    old = tmp_path / "older.jsonl"
+    old.write_text('{"type":"run_done","status":"timeout","summary":"private","t":3}\n')
+    os.utime(old, (1_700_000_000, 1_700_000_000))
+    newest = tmp_path / "latest.jsonl"
+    newest.write_bytes(contents)
+    for target in (tmp_path, newest):
+        assert main(["replay", str(target)]) == 1
+        captured = capsys.readouterr()
+        assert not captured.out
+        assert "latest.jsonl" in captured.err and "no events" in captured.err
+        assert "private" not in captured.err
+
+
+def test_replay_lists_only_known_outcomes_newest_first(tmp_path, capsys, monkeypatch):
+    monkeypatch.setenv("FREEFALL_RUNS_DIR", str(tmp_path))
+    old = tmp_path / "older.jsonl"
+    old.write_text(
+        '{"type":"session","provider":"private-model","task":"private-request"}\n'
+        '{"type":"turn_done","text":"private-reply"}\n'
+        '{"type":"run_done","status":"timeout","summary":"private-summary","t":3}\n'
+        '{"type":"run_done","status":"done","t":4}\n'
+        '{"type":"run_done","status":"done","t":5}\n'
+        '{"type":"run_done","status":"private-status"}\n'
+        '{"type":"run_done","status":["private-value"]}\n'
+    )
+    os.utime(old, (1_700_000_000, 1_700_000_000))
+    (tmp_path / "newest.jsonl").touch()
+    (tmp_path / "directory.jsonl").mkdir()
+    assert main(["replay", "--list"]) == 0
+    result = capsys.readouterr()
+    assert not result.err
+    assert "private" not in result.out
+    assert result.out.splitlines() == ["newest.jsonl  empty", "older.jsonl  done=2 other=2 timeout=1"]
+
+
+def test_listing_marks_partial_and_invalid_logs_and_keeps_scanning(tmp_path, capsys):
+    (tmp_path / "empty.jsonl").touch()
+    (tmp_path / "ongoing.jsonl").write_text('{"type":"session","provider":"private"}\n')
+    (tmp_path / "partial.jsonl").write_text('{"type":"run_done","status":"done"}\n{"type":')
+    (tmp_path / "bad.jsonl").write_text('{"type":"run_done","status":"done"}\ninvalid\n')
+    assert main(["replay", "--list", str(tmp_path)]) == 1
+    output = capsys.readouterr()
+    assert set(output.out.splitlines()) == {
+        "empty.jsonl  empty",
+        "ongoing.jsonl  no recorded outcome",
+        "partial.jsonl  incomplete",
+        "bad.jsonl  invalid",
+    }
+    assert "private" not in output.err
+
+
+def test_listing_keeps_going_after_a_read_error_and_explicit_replay_still_works(tmp_path, monkeypatch, capsys):
+    from freefall import telemetry
+
+    good = tmp_path / "good.jsonl"
+    good.write_text('{"type":"run_done","status":"timeout","summary":"private","t":1}\n')
+    bad = tmp_path / "bad.jsonl"
+    bad.touch()
+    real = telemetry.iter_run
+
+    def read(path):
+        if path == bad:
+            raise PermissionError("private diagnostic")
+        return real(path)
+
+    monkeypatch.setattr(telemetry, "iter_run", read)
+    assert main(["replay", "--list", str(tmp_path)]) == 1
+    summary = capsys.readouterr()
+    assert set(summary.out.splitlines()) == {"bad.jsonl  unreadable", "good.jsonl  timeout=1"}
+    assert not summary.err
+    assert main(["replay", str(good)]) == 0
+    assert "timeout: private" in capsys.readouterr().out
+
+
 def test_replay_ignores_directories_with_jsonl_suffix(tmp_path, capsys):
     (tmp_path / "archive.jsonl").mkdir()
     assert main(["replay", str(tmp_path)]) == 1

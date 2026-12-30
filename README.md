@@ -254,7 +254,10 @@ freefall run --voice --provider gemini:gemini-3.1-flash-lite           # microph
 freefall run --voice-file hello.wav --provider gemini:gemini-3.1-flash-lite
 freefall run --voice-file hola.wav --stt whisper-local --stt-language es   # voice stays on this Mac (below)
 freefall replay runs/                                                  # timing table of the last run
+freefall replay --list runs/                                           # filenames and outcome counts, newest first
 ```
+
+An empty latest log makes `replay` report that it has no events and exit with status 1. Use `freefall replay --list` to find a previous run by outcome, then pass its path to `freefall replay`. The list omits requests and replies. A damaged or unreadable log is marked in the list and gives the command exit status 1.
 
 ### Voice that stays on your Mac
 
