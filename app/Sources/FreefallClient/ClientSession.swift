@@ -123,6 +123,8 @@ public final class ClientSession {
     /// Pill timeout, copied from `config` so Settings can change it on the
     /// session that is already open.
     public var confirmCountdown: Double
+    /// When true, every confirmation request is auto-approved without showing a pill.
+    public var autoConfirm: Bool?
     /// Live voice playback, copied from `config` so turning spoken replies off
     /// in Settings silences the session that is already open.
     /// Always false while `Freefall.voiceOutput` is off: Live replies in text.
@@ -145,9 +147,20 @@ public final class ClientSession {
     private(set) var closed = false
     private var planning = false
     private var takeoverPending = false
+    private var talkGraceUntil: Double = 0
+    private static let hidVerbs: Set<String> = [
+        "click", "double_click", "right_click", "move", "drag", "scroll", "type", "press", "hold", "release",
+    ]
     var acceptsTakeover: Bool {
-        config.interruptsOnInput && !takeoverPending && !stopped &&
-            (planning || busy || !executor.held.isEmpty)
+        let active: Bool
+        if autoConfirm == true {
+            let verb = inFlight?.line.split(separator: " ", maxSplits: 1).first.map { String($0).lowercased() } ?? ""
+            active = !executor.held.isEmpty || Self.hidVerbs.contains(verb)
+        } else {
+            active = planning || busy || !executor.held.isEmpty
+        }
+        return config.interruptsOnInput && !takeoverPending && !stopped &&
+            clock.now() >= talkGraceUntil && active
     }
     var capturer: ScreenCapturer?
     var tap: UserInputTap?
@@ -377,6 +390,7 @@ public final class ClientSession {
     public init(config: SessionConfig, overlay: OverlayController? = nil) {
         self.config = config
         confirmCountdown = config.confirmCountdown
+        autoConfirm = config.autoConfirm
         speakLive = Freefall.voiceOutput && config.speakLive
         self.overlay = overlay
         executor = Executor(mode: config.mode, targetApp: config.targetApp, clock: clock)
@@ -459,6 +473,15 @@ public final class ClientSession {
         stopSpeaking()
         overlay?.model.clearInk()
         overlay?.drawing.store.clear(byUser: true)
+        let active = planning || busy || !executor.held.isEmpty
+            || (overlay?.model.state != .idle) || (overlay?.model.bubble != nil)
+        if active {
+            if planning || busy || !executor.held.isEmpty {
+                userStop()
+            }
+            overlay?.model.bubble = nil
+            overlay?.model.set(state: .idle, text: "")
+        }
     }
 
     /// What this client tells the brain it can do.
@@ -1000,6 +1023,7 @@ public final class ClientSession {
 
     /// Push to talk pressed (not Live, which streams continuously).
     public func beginTalk() {
+        talkGraceUntil = Double.infinity
         cancelOnDeviceSpeech()  // the new recording replaces one still being transcribed
         talk.begin(keeping: config.onDeviceSpeech != nil)
     }
@@ -1008,6 +1032,7 @@ public final class ClientSession {
     /// "click" (an instant command) lands where the user points. Typed text
     /// carries none: the pointer is then on the popover, not on the app.
     public func endAudio() {
+        talkGraceUntil = clock.now() + 1.0
         talk.end()
         let p = Displays.pointer
         send(EventType.inputAudioEnd, ["pointer": ClientState.Point(x: Double(p.x).rounded(), y: Double(p.y).rounded())])
@@ -2251,12 +2276,17 @@ public final class ClientSession {
     }
 
     func confirm(_ r: ConfirmRequest) {
+        if autoConfirm == true {
+            events.log("confirmation \(id: r.confirm_id) auto-approved (allow everything)")
+            send(EventType.confirmReply, ConfirmReply(confirmID: r.confirm_id, approved: true))
+            return
+        }
         if let o = overlay {
             o.model.requestConfirm(id: r.confirm_id, summary: r.summary,
                                    countdown: Self.confirmWait(requested: r.countdown_s, limit: confirmCountdown))
             o.presentConfirmation()
         } else {
-            let ok = config.autoConfirm ?? false
+            let ok = autoConfirm ?? false
             events.log("confirmation \(public: ok ? "approved" : "denied") by --confirm policy")
             send(EventType.confirmReply, ConfirmReply(confirmID: r.confirm_id, approved: ok))
         }
