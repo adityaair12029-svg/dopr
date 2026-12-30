@@ -78,8 +78,9 @@ def test_idle_pause_closes_valve_and_sends_zero_frames_and_zero_silent_audio():
         assert sent_audio == []
 
         # Push multiple changing screen frames (e.g. watching video / reading mail): 0 frames leave!
+        pushed = []
         for seq, color in enumerate(("red", "green", "blue", "yellow"), start=1):
-            s.ring.push(Frame(_screen(color), 128, 96, now[0] + seq * 0.1, seq=seq))
+            pushed.append(s.ring.push(Frame(_screen(color), 128, 96, now[0] + seq * 0.1, seq=seq)))
             await asyncio.sleep(0.03)
         assert sent_frames == []
         assert agent.metrics.frames_sent == 0
@@ -102,12 +103,10 @@ def test_idle_pause_closes_valve_and_sends_zero_frames_and_zero_silent_audio():
         assert len(sent_audio) >= 2
         assert sent_audio[-1] == voiced_chunk
 
-        # Push one fresh frame after resume: re-anchor sends it immediately.
-        reanchor = Frame(_screen("purple"), 128, 96, now[0] + 0.1)
-        s.ring.push(reanchor)
-        await asyncio.sleep(0.08)
+        # The frame captured while paused is sent immediately on resume as a re-anchor keyframe.
+        await asyncio.sleep(0.05)
         assert len(sent_frames) == 1
-        assert sent_frames[0].seq == reanchor.seq
+        assert sent_frames[0].seq == pushed[-1].seq
 
         await s.live_stop()
 
@@ -257,7 +256,7 @@ def test_safety_confirm_freezes_frames_and_audio_and_fences_queued_calls_even_wh
                 frames_before = len(sent_frames)
                 audio_before = len(sent_audio)
                 s.ring.push(Frame(_screen("blue", 1280, 831), 1280, 831, s.clock.now() + 0.1, seq=50))
-                s.ring.push(Frame(_screen("green", 1280, 831), 1280, 831, s.clock.now() + 0.2, seq=51))
+                last_paused = s.ring.push(Frame(_screen("green", 1280, 831), 1280, 831, s.clock.now() + 0.2, seq=51))
                 agent.feed_audio(tone(0.1))
                 await asyncio.sleep(0.08)
                 assert len(sent_frames) == frames_before
@@ -282,12 +281,11 @@ def test_safety_confirm_freezes_frames_and_audio_and_fences_queued_calls_even_wh
                 # Only Call #1's command reached the app (never Call #2's press return or Call #3's draw).
                 assert [line for _, _, line in s.acted] == ['type "pay now"']
 
-                # Clean resume: a fresh frame pushes immediately as re-anchor, and a new Call #4 at epoch 1 runs!
-                reanchor = Frame(_screen("orange", 1280, 831), 1280, 831, s.clock.now() + 0.5)
-                s.ring.push(reanchor)
+                # Clean resume: the frame captured during SAFETY_PAUSED pushes immediately as re-anchor,
+                # and a new Call #4 at epoch 1 runs!
                 await asyncio.sleep(0.08)
                 assert len(sent_frames) == frames_before + 1
-                assert sent_frames[-1].seq == reanchor.seq
+                assert sent_frames[-1].seq == last_paused.seq
 
                 await agent._on_event(LiveEvent("tool_call", call_id="a4", name="act", args={"lines": ["wait 10"]}))
                 await asyncio.gather(*agent.tasks, return_exceptions=True)

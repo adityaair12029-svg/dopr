@@ -437,6 +437,7 @@ class LiveAgent:
         self._preroll: deque[bytes] = deque()
         self._preroll_bytes = 0
         self._reanchor_frame = False
+        self._reanchor_gen = 0
         self.last_voice_t = -1e9
         self.last_tool_t = -1e9
         self.trace: list[dict[str, Any]] = []
@@ -541,6 +542,36 @@ class LiveAgent:
         self._preroll.clear()
         self._preroll_bytes = 0
 
+    def _wake_frames(self) -> None:
+        """Wake `_frames` immediately after resuming the stream valve."""
+        ring = getattr(self.s, "ring", None)
+        notify = getattr(ring, "notify", None)
+        if callable(notify):
+            notify()
+
+    def _frames_wait_timeout(self) -> float:
+        """Bound `_frames` wait when STREAMING so idle pause closes promptly on a static screen."""
+        idle_pause_s = getattr(self, "idle_pause_s", 0.0)
+        if self.valve.state != StreamState.STREAMING or idle_pause_s <= 0:
+            return 5.0
+        if self.tasks or getattr(self.s, "acting", False) is True:
+            return 5.0
+        job = getattr(self.s, "job", None)
+        done_fn = getattr(job, "done", None)
+        if callable(done_fn) and done_fn() is False:
+            return 5.0
+        now = self.s.clock.now()
+        if not isinstance(now, (int, float)) or now < self.playing_until + PLAYBACK_SLACK_S:
+            return 5.0
+        last = max(
+            getattr(self, "last_activity_t", 0.0),
+            self.last_voice_t,
+            self.last_tool_t,
+            self.last_act_t if self.last_act_t is not None else -1e9,
+        )
+        remaining = idle_pause_s - (now - last)
+        return min(5.0, max(0.05, remaining))
+
     def _is_idle_now(self) -> bool:
         """True when no task, speech, playback or recent tool call is active
         for at least `idle_pause_s` seconds."""
@@ -613,6 +644,7 @@ class LiveAgent:
         if isinstance(now, (int, float)):
             self.last_activity_t = now
         self._reanchor_frame = True
+        self._reanchor_gen += 1
         reason = "confirm_approved" if approved else "confirm_denied"
         epoch = valve.resume(reason)
         if isinstance(now, (int, float)):
@@ -625,16 +657,21 @@ class LiveAgent:
                 }
             )
         await self._set_backend_paused(False)
+        if self.valve.frames_open and not self.closed:
+            self._wake_frames()
         return epoch
 
     async def resume_stream(self, reason: str = "activity") -> int:
         """Wake from IDLE_PAUSED on speech onset, user task, or tool event."""
+        if self.closed:
+            return self.epoch
         now = self.s.clock.now()
         if isinstance(now, (int, float)):
             self.last_activity_t = now
         valve = getattr(self, "valve", None)
         if valve is not None and valve.state == StreamState.IDLE_PAUSED:
             self._reanchor_frame = True
+            self._reanchor_gen += 1
             epoch = valve.resume(reason)
             if isinstance(now, (int, float)):
                 self.trace.append(
@@ -646,6 +683,8 @@ class LiveAgent:
                     }
                 )
             await self._set_backend_paused(False)
+            if self.valve.frames_open and not self.closed:
+                self._wake_frames()
             return epoch
         return self.epoch
 
@@ -741,9 +780,16 @@ class LiveAgent:
                 self._buffer_preroll(pcm)
                 self.last_voice_t = self.s.clock.now()
                 await self.resume_stream("voice")
+                if self.closed or not self.valve.audio_open:
+                    self._clear_preroll()
+                    if self.audio_overrun and self.audio_q.empty():
+                        self.audio_overrun = False
+                    continue
                 chunks = list(self._preroll)
                 self._clear_preroll()
                 for chunk in chunks:
+                    if self.closed or not self.valve.audio_open:
+                        break
                     self.metrics.audio_s += len(chunk) / 2 / 24000
                     try:
                         await self.backend.send_audio(chunk, 24000)
@@ -803,8 +849,26 @@ class LiveAgent:
         crops of small changes for backends that bill each image separately."""
         ring = self.s.ring
         last_seq, last_sent, prev = 0, -1e9, None
+        reanchor_failed: tuple[int, int] = (-1, -1)
         while True:
-            f = await ring.wait_for(lambda f, after=last_seq: f.seq > after, timeout=5)
+            reanchor_gen = self._reanchor_gen
+
+            def _ready(
+                f: Frame,
+                after: int = last_seq,
+                failed: tuple[int, int] = reanchor_failed,
+            ) -> bool:
+                if f.seq > after:
+                    return True
+                return (
+                    self._reanchor_frame
+                    and self.valve.frames_open
+                    and f.seq == ring.seq
+                    and (self._reanchor_gen, f.seq) != failed
+                    and not self.frame_held(f)
+                )
+
+            f = await ring.wait_for(_ready, timeout=self._frames_wait_timeout())
             if self.valve.state == StreamState.STREAMING and self._is_idle_now():
                 await self.enter_idle_pause("idle")
             if not self.valve.frames_open:
@@ -821,7 +885,9 @@ class LiveAgent:
                 if f is not None and prev is not None and idle > self.keepalive_s and not held:
                     await self.backend.send_frame(f)  # keeps the 120 s idle timer away
                 continue
-            if self._reanchor_frame:
+            reanchoring = self._reanchor_frame
+            reanchor_gen = self._reanchor_gen
+            if reanchoring:
                 prev = None  # force a fresh full keyframe right after resume
             else:
                 # Wait out the gap, but wake early when the user starts talking.
@@ -837,7 +903,13 @@ class LiveAgent:
                         last_seq = f_now.seq
                     self.metrics.frames_skipped += 1
                     continue
+                if self._reanchor_frame:
+                    reanchoring = True
+                    reanchor_gen = self._reanchor_gen
+                    prev = None
             f = ring.newest()
+            if f is None:
+                continue
             last_seq = f.seq
             if self.frame_held(f):
                 self.metrics.frames_skipped += 1
@@ -846,6 +918,8 @@ class LiveAgent:
                 with Image.open(BytesIO(f.jpeg)) as im:
                     img = im.convert("RGB")
             except Exception:
+                if reanchoring:
+                    reanchor_failed = (reanchor_gen, f.seq)
                 continue
             frac, box = diff_box(prev, img)
             if box is None:
@@ -867,9 +941,13 @@ class LiveAgent:
                 return
             if sent:
                 self.metrics.frames_sent += 1
-                self._reanchor_frame = False
+                if self._reanchor_gen == reanchor_gen:
+                    self._reanchor_frame = False
+                reanchor_failed = (-1, -1)
                 last_sent = time.monotonic()
                 prev = img
+            elif reanchoring:
+                reanchor_failed = (reanchor_gen, f.seq)
 
     def _crop(self, f: Frame, img: Image.Image, box) -> tuple[Frame, str]:
         x0, y0, x1, y1 = box
