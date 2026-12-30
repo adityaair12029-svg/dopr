@@ -1383,6 +1383,334 @@ def test_live_batch_holds_the_turn_between_lines():
     asyncio.run(run())
 
 
+def test_delegate_while_a_planner_job_runs_is_queued_not_dropped():
+    """A second spoken request while a delegated job holds the turn used to
+    die as a bare busy error: the voice model apologised and no task was
+    ever created for it. It now queues behind the running job."""
+
+    async def run():
+        s, _ = local_session()
+        started = []
+        try:
+            await s.live_start()
+
+            async def fake_start(text, user=False):
+                started.append(text)
+                if len(started) == 1:
+                    raise ValueError("busy, stop the active task first")
+                s.job = asyncio.create_task(asyncio.sleep(0))
+                return {"task_id": 99, "state": "active"}
+
+            s.start = fake_start
+            s.describe = lambda t: {"state": "done", "notes": ["page open"]}
+            s.job = asyncio.create_task(asyncio.sleep(0.2))
+            out = await s.live.tool_task("delegate", "go to the One Piece Wikipedia page")
+            assert out["ok"] and out.get("queued"), out
+            async with asyncio.timeout(3):
+                while len(started) < 2:
+                    await asyncio.sleep(0.02)
+            assert started == ["go to the One Piece Wikipedia page"] * 2
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("requests", "expected"),
+    [
+        (["Read the first label", "Read the second label"], ["Read the first label", "Read the second label"]),
+        (["Read the first label", "read the first label."], ["Read the first label"]),
+    ],
+)
+def test_queued_delegates_run_in_order_and_a_repeat_only_once(requests, expected):
+    """ChatGPT Live sent the same request twice while a task ran, and both copies ran."""
+
+    async def run():
+        s, _ = local_session()
+        agent = LiveAgent(s, FakeLiveBackend(), None, None)
+        started = []
+
+        async def fake_start(text, user=False):
+            if not s.job.done():
+                raise ValueError("busy, stop the active task first")
+            started.append(text)
+            s.job = asyncio.get_running_loop().create_future()
+            return {"task_id": len(started), "state": "active"}
+
+        async def watch(task_id, listed=None):
+            await asyncio.wait([s.job])
+
+        async def finish_job():
+            s.job.set_result(None)
+            await asyncio.sleep(0.02)
+
+        try:
+            s.start = fake_start
+            agent._watch_delegate = watch
+            s.job = asyncio.get_running_loop().create_future()
+            for text in requests:
+                assert (await agent.tool_task("delegate", text))["ok"]
+            await finish_job()
+            assert started == expected[:1]
+            # Sent once more while it runs: still the same request.
+            assert "already running" in (await agent.tool_task("delegate", requests[0]))["note"]
+            for _ in expected:
+                await finish_job()
+            assert started == expected
+            # Asked again after it ended: a new request.
+            s.job = asyncio.get_running_loop().create_future()
+            await agent.tool_task("delegate", requests[0])
+            await finish_job()
+            assert started == [*expected, requests[0]]
+            await finish_job()
+        finally:
+            await agent.close()
+            await s.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("failure", ["busy", "reply", "disconnected"])
+def test_queued_delegate_reports_an_uncertain_start_without_replaying(failure):
+    async def run():
+        s, _ = local_session()
+        agent = LiveAgent(s, FakeLiveBackend(), None, None)
+        agent.backend.send_text = AsyncMock(side_effect=OSError("fixture") if failure == "disconnected" else None)
+        try:
+            s.job = asyncio.get_running_loop().create_future()
+            reply = await agent.tool_task("delegate", "Read the second label")
+            assert reply["queued"]
+            s.job.set_result(None)
+            if failure == "reply":
+                # start() scheduled the job, but constructing its reply failed.
+                s.plan = AsyncMock()
+                s.describe = Mock(side_effect=ValueError("private fixture"))
+                await asyncio.gather(*agent.tasks)
+                await s.job
+                s.plan.assert_awaited_once()
+                assert len(s.tasks.recent(8)) == 1
+            else:
+                # Another Live action got the turn before the watcher woke.
+                with s.live_turn() as held:
+                    assert held
+                    async with asyncio.timeout(2):
+                        await asyncio.gather(*agent.tasks)
+                assert not s.tasks.recent(8)
+            note = "Could not confirm whether a queued task started. Do not repeat it automatically."
+            agent.backend.send_text.assert_awaited_once_with(f"[Freefall note] {note}")
+            assert agent.metrics.errors == (
+                [note, "Could not send the queued task notice."] if failure == "disconnected" else [note]
+            )
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
+def test_queued_delegate_waits_for_the_whole_running_task_list():
+    """Between two tasks of a list no single job runs, but the turn is still taken."""
+
+    async def run():
+        s, _ = local_session()
+        agent = LiveAgent(s, FakeLiveBackend(), None, None)
+        agent.backend.send_text = AsyncMock()
+        try:
+            loop = asyncio.get_running_loop()
+            s.job, s.list_job = loop.create_future(), loop.create_future()
+            reply = await agent.tool_task("delegate", "Read the second label")
+            assert reply["queued"]
+            s.start = AsyncMock(side_effect=ValueError("fixture"))
+            s.job.set_result(None)
+            for _ in range(5):
+                await asyncio.sleep(0)
+            s.start.assert_not_awaited()
+            s.list_job.set_result(None)
+            async with asyncio.timeout(2):
+                await asyncio.gather(*agent.tasks)
+            s.start.assert_awaited_once()
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
+def running_task(s, outcome):
+    t = s.tasks.add("Open Safari", activate=True)
+    s.current = t.id
+    release = asyncio.Event()
+
+    async def job():
+        await release.wait()
+        if outcome != "done":
+            s.stopped.add(t.id)
+            s.tasks.note(f"not finished ({outcome})", t.id)
+        s.tasks.done(t.id)
+        s.current = None
+
+    s.job = asyncio.create_task(job())
+    return t, release
+
+
+@pytest.mark.parametrize("outcome", ["error", "timeout", "stopped"])  # "stopped": a takeover
+def test_queued_delegate_is_dropped_when_the_running_task_did_not_finish(outcome):
+    async def run():
+        s, _ = local_session()
+        agent = LiveAgent(s, FakeLiveBackend(), None, None)
+        agent.backend.send_text = AsyncMock()
+        try:
+            _, release = running_task(s, outcome)
+            assert (await agent.tool_task("delegate", "Read the second label"))["queued"]
+            s.start = AsyncMock(return_value={"task_id": 99, "state": "active"})
+            release.set()
+            async with asyncio.timeout(2):
+                await asyncio.gather(*agent.tasks, return_exceptions=True)
+            s.start.assert_not_awaited()
+            sent = [c.args[0] for c in agent.backend.send_text.await_args_list]
+            assert len(sent) == 1 and "dropped" in sent[0].lower(), sent
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
+def test_queued_delegate_starts_after_a_normal_finish():
+    async def run():
+        s, _ = local_session()
+        agent = LiveAgent(s, FakeLiveBackend(), None, None)
+        agent.backend.send_text = AsyncMock()
+        agent._watch_delegate = AsyncMock()
+        try:
+            _, release = running_task(s, "done")
+            assert (await agent.tool_task("delegate", "Read the second label"))["queued"]
+            s.start = AsyncMock(return_value={"task_id": 99, "state": "active"})
+            release.set()
+            async with asyncio.timeout(2):
+                await asyncio.gather(*agent.tasks, return_exceptions=True)
+            s.start.assert_awaited_once()
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
+def test_stop_drops_a_queued_delegate_with_one_line():
+    async def run():
+        s, _ = local_session()
+        agent = LiveAgent(s, FakeLiveBackend(), None, None)
+        s.live = agent
+        agent.backend.send_text = AsyncMock()
+        try:
+            running_task(s, "done")
+            assert (await agent.tool_task("delegate", "Read the second label"))["queued"]
+            s.start = AsyncMock(return_value={"task_id": 99, "state": "active"})
+            await asyncio.sleep(0.02)
+            await s.stop(notify=False)
+            await asyncio.sleep(0.05)
+            s.start.assert_not_awaited()
+            sent = [c.args[0] for c in agent.backend.send_text.await_args_list]
+            assert len(sent) == 1 and "dropped" in sent[0].lower(), sent
+        finally:
+            s.live = None
+            await s.close()
+
+    asyncio.run(run())
+
+
+def test_a_repeat_of_the_running_delegation_is_not_queued():
+    async def run():
+        s, _ = local_session()
+        agent = LiveAgent(s, FakeLiveBackend(), None, None)
+        started = []
+
+        async def fake_start(text, user=False):
+            if s.job is not None and not s.job.done():
+                raise ValueError("busy, stop the active task first")
+            started.append(text)
+            s.job = asyncio.get_running_loop().create_future()
+            return {"task_id": len(started), "state": "active"}
+
+        async def watch(task_id, listed=None):
+            await asyncio.wait([s.job])
+
+        try:
+            s.start = fake_start
+            agent._watch_delegate = watch
+            assert (await agent.tool_task("delegate", "Read the second label"))["ok"]
+            await agent.tool_task("delegate", "read the second label.")
+            s.job.set_result(None)
+            await asyncio.sleep(0.05)
+            if not s.job.done():
+                s.job.set_result(None)
+            await asyncio.sleep(0.05)
+            assert started == ["Read the second label"], started
+        finally:
+            await agent.close()
+            await s.close()
+
+    asyncio.run(run())
+
+
+def test_delegate_text_reaches_the_planner_unchanged():
+    async def run():
+        s, _ = local_session()
+        agent = LiveAgent(s, FakeLiveBackend(), None, None)
+        agent._watch_delegate = AsyncMock()
+        s.start = AsyncMock(return_value={"task_id": 1, "state": "active"})
+        agent.user_text = "Go to the One Piece Wikipedia page."
+        try:
+            await agent.tool_task("delegate", "go to the One Piece Wikipedia page")
+            assert s.start.await_args.args[0] == "go to the One Piece Wikipedia page"
+            await agent.tool_task("delegate", "ikipedia page.")
+            assert s.start.await_args.args[0] == "ikipedia page."
+        finally:
+            await agent.close()
+            await s.close()
+
+    asyncio.run(run())
+
+
+def test_an_instant_command_is_not_queued_behind_a_running_task():
+    async def run():
+        s, _ = local_session()
+        agent = LiveAgent(s, FakeLiveBackend(), None, None)
+        try:
+            running_task(s, "done")
+            reply = await agent.tool_task("delegate", "scroll down")
+            assert not reply.get("queued"), reply
+        finally:
+            await agent.close()
+            await s.close()
+
+    asyncio.run(run())
+
+
+def test_cancelling_a_queued_delegate_leaves_the_running_job_alone():
+    async def run():
+        s, _ = local_session()
+        agent = LiveAgent(s, FakeLiveBackend(), None, None)
+        try:
+            waiting = asyncio.Event()
+
+            class Job(asyncio.Future):
+                def add_done_callback(self, fn, *, context=None):
+                    super().add_done_callback(fn, context=context)
+                    waiting.set()
+
+            s.job = Job()
+            reply = await agent.tool_task("delegate", "Read the second label")
+            assert reply["queued"]
+            async with asyncio.timeout(2):
+                await waiting.wait()  # the watcher subscribed to completion
+            await asyncio.gather(*agent.cancel_tools(), return_exceptions=True)
+            assert not s.job.done()
+            assert not s.tasks.recent(8)
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
 def live_confirm_session(monkeypatch):
     """A Background session bound to FixtureApp whose gate asks about every
     line, with a fake client that records what it is sent."""

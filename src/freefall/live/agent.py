@@ -21,6 +21,7 @@ import json
 import re
 import sys
 import time
+from collections.abc import Coroutine
 from dataclasses import dataclass, field
 from io import BytesIO
 from typing import Any
@@ -443,6 +444,7 @@ class LiveAgent:
         self.metrics = LiveMetrics()
         self.refs: dict[str, Found] = {}
         self.tasks: set[asyncio.Task] = set()
+        self.delegated: dict[str, asyncio.Task] = {}  # request -> its watcher, until its task ends
         self._tool_tasks: dict[str, asyncio.Task] = {}
         self._call_epochs: dict[asyncio.Task, int] = {}
         self._cancelled_calls: set[str] = set()
@@ -1498,10 +1500,24 @@ class LiveAgent:
                         # The live model wrote this text: never a user task for memory.
                         t = await s.start(text, user=False)
                     except ValueError as exc:
-                        return {"ok": False, "error": str(exc)}
-                    watcher = asyncio.create_task(self._watch_delegate(t["task_id"], t.get("list")))
-                    self.tasks.add(watcher)
-                    watcher.add_done_callback(self.tasks.discard)
+                        # Queue a planner request behind the running job. A busy Live
+                        # act batch is short and stays a refusal, and so do instant
+                        # commands and routines: they run now or never.
+                        if not self._planner_jobs() or s.acting or not s.plain_request(text):
+                            return {"ok": False, "error": str(exc)}
+                        if self._delegate_key(text) in self.delegated:
+                            # The voice model can send a request again while it waits or runs.
+                            return {"ok": True, "note": "this request is already running or queued; it was not added again"}
+                        self._track_delegate(text, self._queued_delegate(text, self._turn_tasks()))
+                        return {
+                            "ok": True,
+                            "queued": True,
+                            "note": (
+                                "another task is still running; this one is queued and will start "
+                                "if that task finishes. Tell the user it is queued, not started yet."
+                            ),
+                        }
+                    self._track_delegate(text, self._watch_delegate(t["task_id"], t.get("list")))
                     return {
                         "ok": True,
                         "task_id": t["task_id"],
@@ -1516,6 +1532,79 @@ class LiveAgent:
             await s.stop(reason="The live conversation stopped the task")
             return {"ok": True}
         return {"ok": True, "tasks": [s.describe(t) for t in s.tasks.recent(8)]}
+
+    def _planner_jobs(self) -> list[asyncio.Future]:
+        """The planner task and the task list still running, if any."""
+        jobs = (getattr(self.s, "job", None), getattr(self.s, "list_job", None))
+        return [j for j in jobs if j is not None and not j.done()]
+
+    @staticmethod
+    def _delegate_key(text: str) -> str:
+        return " ".join(text.split()).rstrip(".!?").casefold()
+
+    def _track_delegate(self, text: str, watch: Coroutine[Any, Any, None]) -> None:
+        """Run the watcher of a delegation and know its request until it ends."""
+        key = self._delegate_key(text)
+        watcher = asyncio.create_task(watch)
+        self.tasks.add(watcher)
+        self.delegated[key] = watcher
+
+        def ended(task: asyncio.Task) -> None:
+            self.tasks.discard(task)
+            if self.delegated.get(key) is task:
+                del self.delegated[key]
+
+        watcher.add_done_callback(ended)
+
+    def _turn_tasks(self) -> list[tuple]:
+        """The entries (task id first) of the task or task list that holds the
+        turn. A running list can still grow, so its own list, not a copy."""
+        s = self.s
+        return s.list[1] if s.list is not None else [(s.current,)]
+
+    async def _queued_delegate(self, text: str, behind: list[tuple]) -> None:
+        """Start a delegation that arrived while a planner job held the turn,
+        then report its end like a delegate that started right away. It is
+        dropped unless every task it waited behind finished normally."""
+        s = self.s
+        try:
+            while True:
+                if running := self._planner_jobs():
+                    # Wake when they end. Cancelling the watcher must not cancel them.
+                    await asyncio.wait(running)
+                if any(entry[0] in s.stopped for entry in behind):
+                    await self._note_dropped("the running task did not finish")
+                    return
+                if not self._planner_jobs():
+                    break
+                behind = self._turn_tasks()  # another request took the turn first
+            if self.closed or self.heard_stop or s.stopping:
+                await self._note_dropped("Freefall was stopped")
+                return
+        except asyncio.CancelledError:
+            # Stop, Esc twice or a takeover cancels the watcher.
+            await self._note_dropped("Freefall was stopped")
+            raise
+        try:
+            t = await s.start(text, user=False)
+        except Exception:
+            # A Live action may have taken the turn. A start can also fail
+            # while describing a job it already created. Never replay it here.
+            note = "Could not confirm whether a queued task started. Do not repeat it automatically."
+            self.metrics.errors.append(note)
+            await self._send_note(note)
+            return
+        await self._watch_delegate(t["task_id"], t.get("list"))
+
+    async def _note_dropped(self, why: str) -> None:
+        if not self.closed:  # nobody is left to tell
+            await self._send_note(f"Queued request dropped: {why}.")
+
+    async def _send_note(self, note: str) -> None:
+        try:
+            await self.backend.send_text(f"[Freefall note] {note}")
+        except Exception:
+            self.metrics.errors.append("Could not send the queued task notice.")
 
     async def _watch_delegate(self, task_id: int, listed: list[int] | None = None) -> None:
         """Wait for the delegated task, or the whole task list it started;
