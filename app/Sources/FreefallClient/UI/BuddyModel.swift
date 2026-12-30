@@ -207,6 +207,11 @@ public final class BuddyModel: ObservableObject {
     var errorStart: Double?
     var stateReset: Double?
     private static let quietLevel = 0.001
+    /// Natural frequency of the follow spring, 1/s.
+    static let followRate = 45.0
+    /// Gentler, for the glide back from a target it was parked on.
+    static let returnRate = 11.0
+    private var returning = false
     private var rawLevel: Double = 0
 
     public init() {
@@ -547,6 +552,7 @@ public final class BuddyModel: ObservableObject {
         }
 
         if holdsOverPausedPill(pointer: pointer) { holdUntil = max(holdUntil ?? 0, t + 0.5) }
+        if flight != nil || tracePath != nil { returning = true }
         if let tr = tracePath, t >= tr.start, flight.map({ $0.finished(at: t) }) ?? true {
             flight = nil  // landed on the pen's start
             let done = t >= tr.start + tr.duration
@@ -569,14 +575,22 @@ public final class BuddyModel: ObservableObject {
                 if flightRipples { clickRipple(at: f.end) }
             }
         } else if followPointer && state != .working && state != .waiting && !(holdUntil.map { t < $0 } ?? false) {
-            // Critically-damped-ish spring toward pointer + rest offset.
+            // Critically damped spring toward pointer + rest offset, solved
+            // exactly for the step: the same path at any frame rate, no
+            // overshoot, and 2 / followRate seconds behind a moving pointer.
             let target = CGPoint(x: pointer.x + Theme.Buddy.restOffset.width, y: pointer.y + Theme.Buddy.restOffset.height)
-            let k = 120.0, damp = 2 * sqrt(k) * 0.72
-            let ax = k * (target.x - p.tip.x) - damp * velocity.x
-            let ay = k * (target.y - p.tip.y) - damp * velocity.y
-            velocity = CGPoint(x: velocity.x + ax * dt, y: velocity.y + ay * dt)
-            p.tip = CGPoint(x: p.tip.x + velocity.x * dt, y: p.tip.y + velocity.y * dt)
+            if returning, hypot(target.x - p.tip.x, target.y - p.tip.y) < 40 { returning = false }
+            let w = returning ? Self.returnRate : Self.followRate, e = exp(-w * dt)
+            func follow(_ x: CGFloat, _ v: CGFloat, _ to: CGFloat) -> (CGFloat, CGFloat) {
+                let d = x - to, c = v + w * d
+                return (to + (d + c * dt) * e, (v - w * c * dt) * e)
+            }
+            let (x, vx) = follow(p.tip.x, velocity.x, target.x), (y, vy) = follow(p.tip.y, velocity.y, target.y)
+            p.tip = CGPoint(x: x, y: y)
+            velocity = CGPoint(x: vx, y: vy)
             p.trail = []
+        } else {
+            returning = true  // parked away from the pointer: glide back, never jump
         }
         // landing callbacks
         if !landing.isEmpty {
