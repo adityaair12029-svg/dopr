@@ -314,7 +314,7 @@ class _Control:
 
     async def __aexit__(self, *exc):
         for path in self.paths:
-            path.unlink(missing_ok=True)
+            await asyncio.to_thread(path.unlink, missing_ok=True)
         self.server.close()
         await self.server.wait_closed()
         return False
@@ -324,7 +324,11 @@ async def _start_windows_control(hub, path):
     server = await asyncio.start_server(hub.control, "127.0.0.1", 0, limit=256 << 10)
     path = Path(path)
     try:
-        _write_private(path, json.dumps({"port": server.sockets[0].getsockname()[1], "token": hub.control_token}))
+        await asyncio.to_thread(
+            _write_private,
+            path,
+            json.dumps({"port": server.sockets[0].getsockname()[1], "token": hub.control_token}),
+        )
     except BaseException:
         server.close()
         await server.wait_closed()
@@ -338,7 +342,7 @@ async def _start_unix_control(hub, path):
     the socket can read it. Both live in ~/.freefall (0700)."""
     path = Path(path)
     token_path = control_token_path(path)
-    _write_private(token_path, hub.control_token + "\n")
+    await asyncio.to_thread(_write_private, token_path, hub.control_token + "\n")
     try:
         server = await asyncio.start_unix_server(hub.control, path)
     except BaseException:
