@@ -152,7 +152,7 @@ struct OnboardingView: View {
 
     var primaryTitle: String {
         switch flow.step {
-        case .share: return "I understand"
+        case .share: return Disclosure.confirmButtonTitle(capture: state.captureMode)
         case .practice: return "Done"
         default: return "Continue"
         }
@@ -381,7 +381,8 @@ struct OnboardingView: View {
             }
             if state.captureMode == .app {
                 privateAppRow
-                Text(state.sendingText + ".").font(.callout).foregroundStyle(OB.ink2)
+                Text(state.sendingText + ". " + Disclosure.privateModeMultiAppNote)
+                    .font(.callout).foregroundStyle(OB.ink2).fixedSize(horizontal: false, vertical: true)
             } else {
                 Text(Disclosure.privateModeHint + " Turn it on here or later in Settings > Privacy.")
                     .font(.callout).foregroundStyle(OB.ink2).fixedSize(horizontal: false, vertical: true)
