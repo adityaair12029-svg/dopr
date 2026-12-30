@@ -509,7 +509,7 @@ enum AppWindows {
             title = L10n.text("History")
             style.insert(.fullSizeContentView)
         case "disclosure":
-            view = AnyView(DisclosureView(state: state, done: onboardingDone))
+            view = AnyView(DisclosureView(state: state, done: onboardingDone, cancelled: onboardingDone))
             title = L10n.text("What Freefall sends")
         case "drive":
             view = AnyView(DriveStepView(state: state, done: onboardingDone))
