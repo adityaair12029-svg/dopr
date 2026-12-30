@@ -97,6 +97,52 @@ def test_fallbacks_stay_with_the_same_company():
         assert all(a.startswith("gemini-") for a in alts)  # Google only
 
 
+@pytest.mark.parametrize(
+    ("spec", "expected"),
+    [
+        ("gemini-live:models/gemini-live-1", ("gemini-live:gemini-4-live",)),
+        ("gemini:models/gemini-live-1", ("gemini-live:gemini-4-live",)),
+        ("gemini-live:", ("gemini-live:gemini-4-live",)),
+        ("gemini-live", ("gemini-live:gemini-4-live",)),
+        ("gemini:", ("gemini-live:gemini-4-live",)),
+        ("gemini", ("gemini-live:gemini-4-live",)),
+        ("gemini-duplex:models/gemini-live-duplex-1", ("gemini-live:gemini-live-1", "gemini-live:gemini-4-live")),
+        ("gemini-duplex:", ("gemini-live:gemini-live-1", "gemini-live:gemini-4-live")),
+        ("gemini-duplex", ("gemini-live:gemini-live-1", "gemini-live:gemini-4-live")),
+        ("gemini-live:models/", ()),
+        ("gemini-live:models/gemini-4-live", ()),
+        ("openai-realtime:models/gpt-realtime-2.1", ()),
+    ],
+)
+def test_fallbacks_normalize_gemini_models_prefix_and_defaults(spec, expected):
+    # Public #1734: backends default empty model names and strip `models/`, so
+    # fallback lookup must normalize the same spellings.
+    assert fallbacks(spec) == expected
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        "gemini-live:models/gemini-live-1",
+        "gemini:models/gemini-live-1",
+        "gemini-live:",
+        "gemini-live",
+        "gemini:",
+        "gemini",
+        "gemini-duplex:models/gemini-live-duplex-1",
+        "gemini-duplex:",
+        "gemini-duplex",
+        "gemini-live:models/gemini-4-live",
+    ],
+)
+def test_fallbacks_match_make_backend_normalized_name(monkeypatch, spec):
+    # Public #1734: fallbacks(spec) must agree with the normalized backend name
+    # that make_backend(spec, ...) constructs.
+    monkeypatch.setenv("GEMINI_API_KEY", KEY)
+    b = make_backend(spec, Config(), silence_ms=300)
+    assert fallbacks(spec) == fallbacks(b.name)
+
+
 def test_make_backend_builds_the_duplex_backend_and_needs_a_key(monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", KEY)
     b = make_backend("gemini-duplex:gemini-live-duplex-1", Config(), silence_ms=300)
@@ -418,6 +464,54 @@ def test_a_client_other_than_the_app_gets_only_allowed_fallbacks(monkeypatch, ca
     err = capsys.readouterr().err
     assert "(fake:fixture)" in err
     assert "gemini-4-live" not in err  # not in the brain's config: never tried
+
+
+@pytest.mark.parametrize(
+    ("spec", "owner", "allowed_providers", "expected_provider"),
+    [
+        ("gemini-live:models/gemini-live-1", True, [], "gemini-live:gemini-4-live"),
+        ("gemini-duplex:", True, [], "gemini-live:gemini-live-1"),
+        ("gemini-live:models/gemini-live-1", False, ["gemini-live"], "gemini-live:gemini-4-live"),
+        ("gemini-live:models/gemini-live-1", False, [], None),
+    ],
+    ids=["owner-prefixed", "owner-duplex-default", "non-owner-allowed", "non-owner-restricted"],
+)
+def test_live_start_prefixed_gemini_fallback_respects_allowed_providers(
+    monkeypatch, spec, owner, allowed_providers, expected_provider
+):
+    # Public #1734: a prefixed/default Gemini Live spec reaches its fallback
+    # when permitted (owner or allowed_providers), and never tries an unpermitted
+    # fallback for non-owner callers.
+    import freefall.live as live_mod
+
+    tried: list[str] = []
+
+    def fake_make_backend(candidate, cfg, **kw):
+        tried.append(candidate)
+        b = FakeLiveBackend(candidate)
+        b.name = candidate
+        if len(tried) == 1:
+            b.connect = AsyncMock(side_effect=ProviderError("RESOURCE_EXHAUSTED"))
+        return b
+
+    monkeypatch.setattr(live_mod, "make_backend", fake_make_backend)
+
+    async def run():
+        s = _session(owner=owner, live_provider=spec, allowed_providers=allowed_providers)
+        try:
+            if expected_provider is None:
+                with pytest.raises(ValueError):
+                    await s.live_start()
+                assert s.live is None
+                assert tried == [spec]
+            else:
+                await s.live_start()
+                assert s.live is not None and s.live.backend.name == expected_provider
+                assert tried == [spec, expected_provider]
+        finally:
+            await s.close()
+
+    asyncio.run(run())
 
 
 # ---- barge-in and a spoken stop on the full-duplex model --------------------
