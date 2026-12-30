@@ -62,6 +62,26 @@ _SEARCH_URL = {
     "github": "https://github.com/search?q=",
     "wikipedia": "https://en.wikipedia.org/wiki/Special:Search?search=",
 }
+# Browser, tab/window, and screen/display modifiers at the end of a search
+# query ("search Google for cats in Chrome", "in a new tab", "on my second
+# screen") belong to the planner, not the search query string.
+_SEARCH_BROWSER_TARGET = (
+    r"(?:the\s+)?browser"
+    r"|google\s+chrome(?:\s+\w+)?"
+    r"|microsoft\s+edge(?:\s+\w+)?"
+    r"|mozilla\s+firefox(?:\s+\w+)?"
+    r"|brave(?:\s+browser)?"
+    r"|safari(?:\s+technology\s+preview)?"
+    r"|chrome|chromium|msedge|edge|firefox|opera|arc|orion|zen(?:\s+browser)?|vivaldi|dia|comet|thorium|waterfox|librewolf|floorp|duckduckgo|sigmaos"
+)
+_SEARCH_MODIFIER = re.compile(
+    r"(?:\s+(?:"
+    r"(?:in|on|using|with)\s+(?:" + _SEARCH_BROWSER_TARGET + r")"
+    r"|in\s+(?:a\s+|an\s+|the\s+)?(?:new\s+(?:tab|window)|incognito(?:\s+(?:tab|window|mode))?|private(?:\s+(?:tab|window|mode|browsing))?|background)"
+    r"|on\s+(?:my\s+|the\s+)?(?:(?:second|other|external|main|primary|left|right)\s+(?:screen|monitor|display)|(?:screen|monitor|display)\s*\d+)"
+    r"))+$",
+    re.I,
+)
 # The Mac executor resolves these exact names in System Settings. Raw custom
 # schemes remain invalid in the parser, including in model-written lines.
 _PANES = {
@@ -347,6 +367,7 @@ def match(
                 query,
                 re.I,
             )
+            or _SEARCH_MODIFIER.search(query)
         ):
             return None
         url = _SEARCH_URL[search[1].lower()] + quote_plus(query)

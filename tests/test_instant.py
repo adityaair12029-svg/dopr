@@ -933,11 +933,27 @@ def test_search_encodes_only_one_query(site, prefix):
         "search youtube for x\npress return",
         "search google for a\rb",
         "search wikipedia for " + "ü" * 100,
+        "search Google for cats in Chrome",
+        "search YouTube for lofi in Safari",
+        "search Wikipedia for Ada Lovelace in a new tab",
+        "search YouTube for lofi music on my second screen",
+        "search Wikipedia for Ada Lovelace in the browser on my second screen",
+        "search Google for cats in a new window",
+        "search GitHub for freefall using Firefox",
         "open sound settings and change volume",
     ],
 )
 def test_compound_or_invalid_opens_fall_through(text):
     assert instant.match(text, platform="macos") is None
+
+
+def test_search_with_in_or_on_in_query_still_matches():
+    assert instant.match("search google for best pizza in nyc", platform="macos").text == (
+        "https://www.google.com/search?q=best+pizza+in+nyc"
+    )
+    assert instant.match("search wikipedia for life on mars", platform="macos").text == (
+        "https://en.wikipedia.org/wiki/Special:Search?search=life+on+mars"
+    )
 
 
 @pytest.mark.parametrize(
