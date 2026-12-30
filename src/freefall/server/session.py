@@ -1713,7 +1713,9 @@ class Session:
                 # Only the Mac client opens a "~/" path.
                 home=Path.home() if resolve_platform(self.platform) == "macos" else None,
             )
-            if intent is None and (name := instant.button_name(text)) is not None:
+            # Guide only points: the planner explains where the control is.
+            guide = (mode or self.mode) == "guide"
+            if intent is None and not guide and (name := instant.button_name(text)) is not None:
                 # "press Save": the one control of that name, else the planner as before.
                 intent = self.named_press(name)
             if intent is not None:
@@ -2609,10 +2611,13 @@ class Session:
                     # real-011 / real-030: the site's open was acknowledged and
                     # the task ended at once, before the browser showed it.
                     not_front = await self.site_in_front(b, site)
-            self.tasks.note("instant: " + "; ".join(b.confirmed), t.id)
+            by_name = intent.kind == "element"
+            if handoff is None or not by_name:
+                self.tasks.note("instant: " + "; ".join(b.confirmed), t.id)
             if handoff is not None:
                 status = "planner"
-                self.tasks.note(f"instant open found no app named {quote(intent.text)}: planning it", t.id)
+                if not by_name:  # a named press sent nothing: the planner reads only the words
+                    self.tasks.note(f"instant open found no app named {quote(intent.text)}: planning it", t.id)
             elif ran and not_front:
                 self.stopped.add(t.id)
                 status = "not_in_front"

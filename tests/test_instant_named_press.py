@@ -423,6 +423,48 @@ def test_a_full_screen_session_never_resolves_a_name(monkeypatch):
     assert planner.calls
 
 
+@pytest.mark.parametrize("own_mode", [True, False])
+def test_guide_mode_with_one_app_leaves_the_words_to_the_planner(monkeypatch, own_mode):
+    """Guide never acts: the planner explains where Save is, with no error."""
+    planner = FakeProvider(script=['done "Save is at the top right"\n'])
+
+    async def run():
+        async with client(monkeypatch, planner) as (ws, s):
+            s.modes = {*s.modes, "guide"}
+            await send(ws, "ax.elements", **payload(FIELD, SAVE, SEND))
+            await asyncio.sleep(0.05)
+            if own_mode:  # the session is in Guide, else only this request
+                s.mode = "guide"
+                await send(ws, "input.text.append", text="press Save")
+            else:
+                await s.start("press Save", mode="guide", user=True)
+            kind, data = await first_of(ws, "error", "computer.commands")
+            assert kind == "computer.commands", data
+            await ack(ws, data["cmds"][0])
+            await until(ws, "task.updated", state="done")
+            assert s.windows_asked == []
+
+    asyncio.run(run())
+    assert planner.calls
+
+
+def test_a_named_press_handed_over_does_not_say_that_no_app_was_found(monkeypatch):
+    planner = FakeProvider(script=['done "planned"\n'])
+
+    async def run():
+        async with client(monkeypatch, planner, windows=2) as (ws, s):
+            await send(ws, "ax.elements", **payload(FIELD, SAVE, SEND))
+            await asyncio.sleep(0.05)
+            await send(ws, "input.text.append", text="press Save")
+            c = (await until(ws, "computer.commands"))["cmds"][0]
+            await ack(ws, c)
+            await until(ws, "task.updated", state="done")
+            assert s.windows_asked
+
+    asyncio.run(run())
+    assert "press Save" in said_to_planner(planner) and "no app named" not in said_to_planner(planner)
+
+
 RISKY = [
     ("press Send", dict(SEND, n=2), "Send"),
     ("press Delete draft", dict(SEND, n=2, title="Delete draft", id="delete"), "Delete draft"),
