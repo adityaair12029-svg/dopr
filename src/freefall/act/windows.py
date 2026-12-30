@@ -34,6 +34,10 @@ KEYEVENTF_KEYUP = 0x0002
 KEYEVENTF_UNICODE = 0x0004
 
 WHEEL_DELTA = 120
+# Lines per wheel notch: Windows' default wheel setting, and the brain's
+# NOTCH_PX of 120 px at SCROLL_PX_PER_LINE = 40 (clients/core/src/plan.rs).
+LINES_PER_NOTCH = 3
+WHEEL_UNITS_PER_LINE = WHEEL_DELTA // LINES_PER_NOTCH
 
 SM_XVIRTUALSCREEN = 76
 SM_YVIRTUALSCREEN = 77
@@ -402,11 +406,13 @@ class WindowsBackend:
             elif e.kind == "scroll":
                 # OSEvent scroll deltas are CGEvent line units: vertical negative
                 # = down (Windows wheel negative = down), horizontal positive =
-                # left (Windows HWHEEL positive = right).
+                # left (Windows HWHEEL positive = right). A line is a third of a
+                # notch, as in the Rust client's wheel_units (public #3393): a
+                # whole notch per line scrolled three times too far.
                 if e.dy:
-                    inputs.append(_mouse_input(MOUSEEVENTF_WHEEL, data=e.dy * WHEEL_DELTA))
+                    inputs.append(_mouse_input(MOUSEEVENTF_WHEEL, data=e.dy * WHEEL_UNITS_PER_LINE))
                 if e.dx:
-                    inputs.append(_mouse_input(MOUSEEVENTF_HWHEEL, data=-e.dx * WHEEL_DELTA))
+                    inputs.append(_mouse_input(MOUSEEVENTF_HWHEEL, data=-e.dx * WHEEL_UNITS_PER_LINE))
             self._dispatch(inputs)
             return
         if e.kind in {"key_down", "key_up"}:

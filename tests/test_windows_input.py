@@ -148,8 +148,40 @@ def test_scroll_directions_and_wheel_units(backend):
     assert inputs[0].mi.dwFlags & W.MOUSEEVENTF_MOVE
     wheels = [i for i in inputs if i.mi.dwFlags in {W.MOUSEEVENTF_WHEEL, W.MOUSEEVENTF_HWHEEL}]
     assert [i.mi.dwFlags for i in wheels] == [W.MOUSEEVENTF_WHEEL, W.MOUSEEVENTF_HWHEEL]
-    assert signed32(wheels[0].mi.mouseData) == -360  # 3 lines down
-    assert signed32(wheels[1].mi.mouseData) == 240  # 2 lines right
+    assert signed32(wheels[0].mi.mouseData) == -120  # 3 lines down: one notch
+    assert signed32(wheels[1].mi.mouseData) == 80  # 2 lines right
+
+
+# The same distances as the Rust client's test (clients/windows/src/keys.rs,
+# scroll_commands_scroll_the_pixels_asked_the_way_asked), so both Windows
+# backends turn one `scroll` line into the same wheel input (public #3393).
+@pytest.mark.parametrize(
+    ("line", "flag", "units"),
+    [
+        ("scroll 10 10 0 360", "MOUSEEVENTF_WHEEL", -360),  # "scroll down": three notches
+        ("scroll 10 10 0 -360", "MOUSEEVENTF_WHEEL", 360),
+        ("scroll 10 10 0 120", "MOUSEEVENTF_WHEEL", -120),
+        ("scroll 10 10 0 918", "MOUSEEVENTF_WHEEL", -920),  # a page of a 1080 px frame
+        ("scroll 10 10 0 3", "MOUSEEVENTF_WHEEL", -40),  # never less than one line
+        ("scroll 10 10 120 0", "MOUSEEVENTF_HWHEEL", 120),
+        ("scroll 10 10 -120 0", "MOUSEEVENTF_HWHEEL", -120),
+    ],
+)
+def test_scroll_line_sends_the_same_wheel_units_as_the_rust_client(backend, line, flag, units):
+    from freefall.act import windows as W
+    from freefall.act.events import HeldState, plan_events
+    from freefall.act.mapping import Mapping
+
+    b, sent = backend
+    frame_1080p = Mapping(1920, 1080, 0, 0, 1920, 1080)
+    for event in plan_events(parse_line(line), frame_1080p, HeldState()):
+        b.post(event)
+    wheels = [
+        (i.mi.dwFlags, signed32(i.mi.mouseData))
+        for i in sent[-1]
+        if i.mi.dwFlags in {W.MOUSEEVENTF_WHEEL, W.MOUSEEVENTF_HWHEEL}
+    ]
+    assert wheels == [(getattr(W, flag), units)]
 
 
 def test_key_events_use_virtual_keys_scan_codes_and_tags(backend):
