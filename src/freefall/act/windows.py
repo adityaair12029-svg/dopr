@@ -7,11 +7,14 @@ tell agent input from real user input, like kCGEventSourceUserData on macOS.
 from __future__ import annotations
 
 import ctypes
+import re
 import time
 from ctypes import wintypes
 
 from .._win32 import OUR_TAG, ensure_dpi_aware
-from .events import OSEvent, grapheme_clusters
+
+from .events import OSEvent, _clusters
+
 
 INPUT_MOUSE = 0
 INPUT_KEYBOARD = 1
@@ -200,6 +203,24 @@ def virtual_key(key: str | None) -> int:
     if vk is None:
         raise ValueError(f"unavailable key on Windows: {key!r}")
     return vk
+
+
+# A line break or tab is always its own press: _clusters would glue one onto
+# a joiner before it or a combining mark after it.
+_KEY_BREAKS = re.compile(r"([\n\r\t])")
+
+
+def typing_clusters(text: str) -> list[str]:
+    """What one SendInput call types each: a whole grapheme cluster (ZWJ
+    emoji, flag, skin tone, keycap, accented letter; events._clusters), or a
+    lone line break or tab (public #3609, #3626)."""
+    out: list[str] = []
+    for part in _KEY_BREAKS.split(text):
+        if part in ("\n", "\r", "\t"):
+            out.append(part)
+        elif part:
+            out.extend(_clusters(part))
+    return out
 
 
 class WindowsBackend:
@@ -406,13 +427,17 @@ class WindowsBackend:
             # One character per SendInput call, TYPE_GAP_S apart (public #1260, as
             # the Windows client since public #939): one burst of KEYEVENTF_UNICODE
             # records dropped and repeated characters in Windows 11 Notepad while
-            # SendInput accepted every record. A surrogate pair stays in one call.
+            # SendInput accepted every record. A grapheme cluster of several code
+            # points (ZWJ emoji, flag, skin tone, combining accent) stays in one
+            # call, as a surrogate pair does (public #3609, #3626); it never takes
+            # the real-key path, which needs a single BMP character.
             # Plain and Shift characters go as real virtual keys where that is
             # safe (_real_key_inputs); never with Caps Lock on, which would
             # invert letter case, nor while any modifier is held.
             text = (e.text or "").replace("\r\n", "\n")
             hkl = None if self._caps_lock_on() else self._foreground_hkl()
-            for n, cluster in enumerate(grapheme_clusters(text)):
+            for n, cluster in enumerate(typing_clusters(text)):
+
                 if n:
                     time.sleep(TYPE_GAP_S)
                 inputs = []
