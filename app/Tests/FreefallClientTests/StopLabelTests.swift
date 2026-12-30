@@ -153,4 +153,15 @@ import Testing
         label(s, "Paused")
         #expect(model.labelText == "Paused")
     }
+
+    @Test func stoppedCapsuleAutoDismissesAfterResetWindow() throws {
+        let s = session()
+        let model = try #require(s.overlay?.model)
+        s.userStop()
+        #expect(model.state == .paused)
+        #expect(model.labelText == "Stopped")
+        model.advance(pointer: .zero, now: BuddyModel.now + 5)
+        #expect(model.state == .idle)
+        #expect(model.labelText.isEmpty)
+    }
 }
