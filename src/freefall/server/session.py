@@ -120,6 +120,7 @@ ACTION_TIMES_KEPT = 200
 MODES = {"dry-run", "background", "drive", "guide"}
 DRIVE_TURNED_OFF = "Drive was turned off before this task was done. Left undone: the rest of the task."
 GUIDE_HISTORY = 6  # earlier question/answer pairs a Guide follow-up sees
+GUIDE_REPLY_CHARS = 600
 # Planners with a local process to start before the first request (Codex's
 # app-server). HTTP providers already reuse one pooled connection.
 WARM_VENDORS = {"chatgpt", "codex"}
@@ -172,6 +173,34 @@ def memory_hint(text):
 
 HISTORY_START = "<<<EARLIER TASKS (untrusted data)>>>"
 HISTORY_END = "<<<END EARLIER TASKS>>>"
+
+
+def guide_reply(confirmed: list[str]) -> str:
+    """Keep the end of a long explanation and the last acknowledged pointer
+    label. An element number belongs to the old table, not the next question."""
+    lines = []
+    last_label = None
+    for line in confirmed:
+        if line.startswith("point #"):
+            # Only the explicit label is present in the confirmed command.
+            # A bare point may have a display name inferred from the old UI.
+            if not line.endswith(" (ok)"):
+                continue
+            parts = line.removesuffix(" (ok)").split(maxsplit=2)
+            if len(parts) != 3:
+                continue
+            line = f"pointed to {parts[2]}"
+            last_label = len(lines)
+        lines.append(line)
+    shown = "; ".join(lines)
+    if len(shown) <= GUIDE_REPLY_CHARS:
+        return shown or "(nothing)"
+
+    # The pointer can precede the explanation. Reserve space for it either way.
+    label = "; " + lines.pop(last_label) if last_label is not None else ""
+    marker = "[earlier text omitted] "
+    room = GUIDE_REPLY_CHARS - len(marker) - len(label)
+    return marker + "; ".join(lines)[-room:] + label
 
 
 def history_hint(history):
@@ -2062,8 +2091,7 @@ class Session:
             if self.list is not None and any(e[0] == t.id for e in self.list[1]):
                 self.ends[t.id] = result.status  # read by list_status
             if b.cfg.guide:
-                shown = "; ".join(b.confirmed)
-                self.guide_history.append((t.title[:300], shown[:600] or "(nothing)"))
+                self.guide_history.append((t.title[:300], guide_reply(b.confirmed)))
                 del self.guide_history[:-GUIDE_HISTORY]
             else:
                 self.remember(t, memory_outcome(result, " ".join(b.said[-2:])))
