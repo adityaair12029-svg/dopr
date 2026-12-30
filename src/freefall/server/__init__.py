@@ -45,28 +45,6 @@ def socket_path(port):
     return directory / f"control-{port}.sock"
 
 
-class _HubLink:
-    """What a paired phone can reach on the session that turned phone access on."""
-
-    def __init__(self, hub):
-        self.hub = hub
-
-    def _session(self):
-        return self.hub.pairing_owner
-
-    def snapshot(self):
-        s = self._session()
-        if s is None:
-            return {"label": "Not connected", "tasks": [], "confirmations": []}
-        return s.pairing_snapshot()
-
-    async def submit(self, text):
-        s = self._session()
-        if s is None:
-            raise ValueError("offline")
-        await s.start(text, user=True)
-
-
 def control_token_path(sock) -> Path:
     """Where the POSIX brain puts the control token: next to its socket."""
     return Path(sock).with_suffix(".token")
@@ -96,6 +74,28 @@ def _write_private(path: Path, text: str) -> None:
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
+
+
+class _HubLink:
+    """What a paired phone can reach on the session that turned phone access on."""
+
+    def __init__(self, hub):
+        self.hub = hub
+
+    def _session(self):
+        return self.hub.pairing_owner
+
+    def snapshot(self):
+        s = self._session()
+        if s is None:
+            return {"label": "Not connected", "tasks": [], "confirmations": []}
+        return s.pairing_snapshot()
+
+    async def submit(self, text):
+        s = self._session()
+        if s is None:
+            raise ValueError("offline")
+        await s.start(text, user=True)
 
 
 # The app that starts this brain puts a fresh random token here (public

@@ -143,15 +143,15 @@ pub struct ConfirmReply {
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
-pub struct PairingRevoke {
-    pub device_id: String,
+pub struct DriveReply {
+    pub request_id: String,
+    pub approved: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
-pub struct DriveReply {
-    pub request_id: String,
-    pub approved: bool,
+pub struct PairingRevoke {
+    pub device_id: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
