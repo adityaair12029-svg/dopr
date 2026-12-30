@@ -46,6 +46,27 @@ pub fn owned(windows: &[X11Window], probe: &dyn ProcessProbe) -> Vec<Owned> {
         .collect()
 }
 
+/// Pick a window's title: EWMH `_NET_WM_NAME` first, else legacy `WM_NAME`.
+/// Trims trailing NUL bytes that some X11 toolkits include; an empty or
+/// NUL-only `_NET_WM_NAME` falls back to `WM_NAME`.
+pub fn pick_title(net_wm_name: Option<&[u8]>, wm_name: Option<&[u8]>) -> String {
+    let decode = |bytes: &[u8]| {
+        let s = String::from_utf8_lossy(bytes);
+        let trimmed = s.trim_end_matches('\0');
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    };
+    net_wm_name
+        .and_then(decode)
+        .or_else(|| wm_name.and_then(decode))
+        .unwrap_or_default()
+}
+
+/// Pick managed window ids from EWMH `_NET_CLIENT_LIST_STACKING`, falling
+/// back to `_NET_CLIENT_LIST` when the window manager only sets the latter.
+pub fn managed_window_ids<'a>(stacking: &'a [u32], client_list: &'a [u32]) -> &'a [u32] {
+    if stacking.is_empty() { client_list } else { stacking }
+}
+
 /// The visible parts of mapped, not minimized password manager windows
 /// (privacy::is_password_manager), by the names their app goes by (`names`:
 /// /proc name, executable, WM_CLASS) and the window title. `windows` is in
@@ -414,6 +435,69 @@ mod tests {
         );
         let covered = vec![w(1, 10, [0, 0, 400, 300]), w(2, 11, [-10, -10, 500, 500])];
         assert!(password_manager_rects_for(&covered, Some(11), &names, &title, &|_| true).is_empty());
+    }
+
+    #[test]
+    fn pick_title_prefers_net_wm_name_and_falls_back_to_wm_name() {
+        assert_eq!(pick_title(Some(b"KDE Wallet"), Some(b"old")), "KDE Wallet");
+        assert_eq!(pick_title(Some(b"KDE Wallet\0"), None), "KDE Wallet");
+        assert_eq!(
+            pick_title(Some("KeePassXC \u{2014} Passw\u{00f6}rter".as_bytes()), None),
+            "KeePassXC \u{2014} Passw\u{00f6}rter"
+        );
+        assert_eq!(pick_title(Some(b""), Some(b"Passwords and Keys")), "Passwords and Keys");
+        assert_eq!(pick_title(Some(b"\0\0"), Some(b"KDE Wallet\0")), "KDE Wallet");
+        assert_eq!(pick_title(None, Some(b"Passwords and Keys")), "Passwords and Keys");
+        assert_eq!(pick_title(None, None), "");
+
+        // A KDE Wallet window that sets only _NET_WM_NAME is still hidden.
+        let w = X11Window {
+            id: 1,
+            frame: 1,
+            pid: Some(12),
+            rect: [0, 0, 300, 200],
+            offset: [0, 0],
+            viewable: true,
+            hidden: false,
+        };
+        assert_eq!(
+            password_manager_rects(
+                &[w],
+                &|_| vec!["kwalletd6".into()],
+                &|_| pick_title(Some(b"KDE Wallet"), None),
+                &|_| true,
+            ),
+            vec![[0.0, 0.0, 300.0, 200.0]]
+        );
+    }
+
+    #[test]
+    fn managed_window_ids_falls_back_to_client_list_so_unmanaged_overlays_cannot_uncover_vaults() {
+        assert_eq!(managed_window_ids(&[1, 2], &[9]), &[1, 2]);
+        assert_eq!(managed_window_ids(&[], &[1, 2]), &[1, 2]);
+        assert_eq!(managed_window_ids(&[], &[]), &[] as &[u32]);
+
+        // When _NET_CLIENT_LIST_STACKING is empty and _NET_CLIENT_LIST names
+        // only the managed vault window (1), an unmanaged overlay (2) above it
+        // must not carve a hole in the blackout.
+        let managed: std::collections::HashSet<u32> = managed_window_ids(&[], &[1]).iter().copied().collect();
+        let w = |id: u32, pid: u32, rect: [i32; 4]| X11Window {
+            id,
+            frame: id,
+            pid: Some(pid),
+            rect,
+            offset: [0, 0],
+            viewable: true,
+            hidden: false,
+        };
+        let list = vec![w(1, 10, [0, 0, 400, 300]), w(2, 11, [0, 0, 400, 300])];
+        let names =
+            |x: &X11Window| -> Vec<String> { vec![if x.pid == Some(10) { "1password" } else { "Overlay" }.into()] };
+        let covers = |x: &X11Window| managed.is_empty() || managed.contains(&x.id);
+        assert_eq!(
+            password_manager_rects(&list, &names, &|_| String::new(), &covers),
+            vec![[0.0, 0.0, 400.0, 300.0]]
+        );
     }
 
     #[test]
