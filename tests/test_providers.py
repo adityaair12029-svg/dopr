@@ -751,3 +751,31 @@ def test_openrouter_gemini_patch_cliff_payload():
     notch = _synthetic_frame(1280, 832)
     url = other.payload(msgs, [notch], 256)["messages"][-1]["content"][0]["image_url"]["url"]
     assert url == notch.data_url()
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        ({"message": None, "code": "rate_limit"}, "openrouter error: rate_limit"),
+        ({"message": None, "type": "server_error"}, "openrouter error: server_error"),
+        ({"message": {"detail": "bad request"}}, "bad request"),
+        ({"message": {"detail": "bad request"}, "code": "invalid_request"}, "invalid_request"),
+    ],
+)
+def test_openai_compatible_stream_error_handles_non_string_message(mock, monkeypatch, error, expected):
+    mock(lambda _: sse([{"error": error}]))
+    provider = get_provider("openrouter:x/y", cfg_with(monkeypatch, OPENROUTER_API_KEY="o"))
+    with pytest.raises(ProviderError) as exc:
+        collect(provider, images=())
+    assert expected in str(exc.value)
+    if error.get("message") is None and (error.get("code") or error.get("type")):
+        assert str(exc.value) == expected
+
+
+def test_openai_compatible_stream_error_redacts_secret_when_message_is_null(mock, monkeypatch):
+    secret = "sk-" + "test" * 4  # synthetic key, built at runtime
+    mock(lambda _: sse([{"error": {"message": None, "detail": secret}}]))
+    provider = get_provider("openrouter:x/y", cfg_with(monkeypatch, OPENROUTER_API_KEY="o"))
+    with pytest.raises(ProviderError) as exc:
+        collect(provider, images=())
+    assert secret not in str(exc.value)
