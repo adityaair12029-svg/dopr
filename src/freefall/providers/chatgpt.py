@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import hashlib
 import json
 import os
 import platform
@@ -861,10 +862,51 @@ def mcp_server_names(codex: str, run: Callable[..., Any] = _run, flags: Sequence
     return names
 
 
-def launch_argv(codex: str, run: Callable[..., Any] = _run) -> list[str]:
+_LAUNCH_CACHE: dict[tuple[Any, ...], list[str]] = {}
+_LAUNCH_CACHE_MAX = 16
+
+
+def _launch_config_paths() -> list[Path]:
+    """Codex config files whose changes can alter features or MCP servers."""
+    codex_home = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex")).expanduser()
+    names = ("config.toml", "managed_config.toml", "requirements.toml")
+    paths = [codex_home / name for name in names]
+    if os.name != "nt":
+        paths.extend(Path("/etc/codex") / name for name in names)
+    return paths
+
+
+def _launch_cache_key(codex: str) -> tuple[Any, ...] | None:
+    """A fingerprint for a cached launch check, or None when it cannot be
+    safely established (missing/unreadable binary or config file)."""
+    try:
+        binary = Path(codex).stat()
+        binary_key = (str(Path(codex).resolve()), binary.st_mtime_ns, binary.st_size, binary.st_ino)
+    except OSError:
+        return None
+    files: list[tuple[str, str | None]] = []
+    for path in _launch_config_paths():
+        try:
+            files.append((str(path), hashlib.sha256(path.read_bytes()).hexdigest()))
+        except FileNotFoundError:
+            files.append((str(path), None))
+        except OSError:
+            return None
+    return (codex, binary_key, tuple(files))
+
+
+def launch_argv(codex: str, run: Callable[..., Any] | None = None) -> list[str]:
     """The locked-down `codex app-server` command line. Raises ProviderError when
-    this Codex cannot be locked down (fail closed)."""
-    features = available_features(codex, run)
+    this Codex cannot be locked down (fail closed). The feature and MCP checks
+    are cached while the Codex binary and its config files are unchanged."""
+    runner = _run if run is None else run
+    cache_key = _launch_cache_key(codex) if run is None else None
+    if cache_key is not None:
+        cached = _LAUNCH_CACHE.pop(cache_key, None)
+        if cached is not None:
+            _LAUNCH_CACHE[cache_key] = cached
+            return list(cached)
+    features = available_features(codex, runner)
     missing = [f for f in REQUIRED_DISABLED if f not in features]
     if missing:
         raise ProviderError(
@@ -872,7 +914,7 @@ def launch_argv(codex: str, run: Callable[..., Any] = _run) -> list[str]:
             "Update Codex (`codex --version`) and try again."
         )
     flags = [x for f in DISABLE_FEATURES if f in features for x in ("--disable", f)]
-    names = mcp_server_names(codex, run, flags)
+    names = mcp_server_names(codex, runner, flags)
     if names is None:
         raise ProviderError(MCP_LIST_FAILED)
     argv = [codex, "app-server", *flags, "-c", 'web_search="disabled"']
@@ -883,6 +925,10 @@ def launch_argv(codex: str, run: Callable[..., Any] = _run) -> list[str]:
                 "it in the Codex config.toml file"
             )
         argv += ["-c", f"mcp_servers.{name}.enabled=false"]
+    if cache_key is not None:
+        _LAUNCH_CACHE[cache_key] = list(argv)
+        while len(_LAUNCH_CACHE) > _LAUNCH_CACHE_MAX:
+            _LAUNCH_CACHE.pop(next(iter(_LAUNCH_CACHE)))
     return argv
 
 
@@ -1191,6 +1237,12 @@ async def shared_client(
     async with _LOCKS[key][1]:
         client = _CLIENTS.get(key)
         if client is not None and not client.closed and client.loop is loop:
+            try:
+                await verify_no_mcp(client, disabled_mcp_servers(argv))
+            except BaseException:
+                _CLIENTS.pop(key, None)
+                await client.close()
+                raise
             return client
         if client is not None:
             # Replaced without close(): a dead app-server leaves the exit list.
