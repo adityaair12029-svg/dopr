@@ -104,6 +104,7 @@ class VercelProvider(OpenAICompatibleProvider):
             payload=self.request(messages, images, tools, max_tokens),
             timing=self.timing,
             base_url=self.base_url,
+            model_spec=self.name,
         ):
             if "error" in ev:
                 err = ev["error"]
@@ -120,10 +121,18 @@ class VercelProvider(OpenAICompatibleProvider):
                     fn = tc.get("function") or {}
                     slot["name"] += fn.get("name") or ""
                     slot["arguments"] += fn.get("arguments") or ""
+                if choice.get("finish_reason") == "length":
+                    self.timing.truncated = True
             usage = ev.get("usage")
             if usage:
                 self.timing.input_tokens = usage.get("prompt_tokens")
                 self.timing.output_tokens = usage.get("completion_tokens")
+                details = usage.get("prompt_tokens_details")
+                cached = details.get("cached_tokens") if isinstance(details, dict) else None
+                if cached is None:
+                    cached = usage.get("cache_read_input_tokens")
+                if isinstance(cached, int) and not isinstance(cached, bool) and cached >= 0:
+                    self.timing.cached_tokens = cached
         for _, call in sorted(calls.items()):
             if call["name"]:
                 self.timing.mark_token()

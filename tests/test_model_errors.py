@@ -121,6 +121,25 @@ def test_responses_failed_event_keeps_the_reason(key, responses):
     assert fail_with(provider) == "OpenAI Responses: response.failed: overloaded (server_error)"
 
 
+@pytest.mark.parametrize(
+    "fields, reason",
+    [
+        (
+            {"message": "Retry in 20 seconds.", "code": "rate_limit_exceeded"},
+            ": Retry in 20 seconds. (rate_limit_exceeded)",
+        ),
+        ({"message": "x" * 190 + FAKE_KEY + " tail"}, ": " + "x" * 190 + "[redacted]"),
+        ({"code": "server_error"}, ": server_error"),
+        ({"message": {"input": "private"}}, ""),
+        ({"error": {"message": "overloaded"}, "message": "private"}, ": overloaded"),
+    ],
+)
+def test_responses_error_event_keeps_only_the_reason(key, responses, fields, reason):
+    event = {"type": "error", "sequence_number": 1, "param": "private", **fields}
+    provider = responses(lambda r: httpx.Response(200, content=f"data: {json.dumps(event)}\n\n".encode()))
+    assert fail_with(provider) == "OpenAI Responses: error" + reason
+
+
 def test_error_text_names_the_host_and_hides_urls():
     request = httpx.Request("POST", "https://user:pw" + AT + "api.example.com/v1/models/x?key=AIza" + "S" * 35)
     assert error_text(httpx.ConnectError("All connection attempts failed", request=request)) == (
@@ -159,15 +178,26 @@ def run_failing(monkeypatch, provider_fails):
             raise RuntimeError("executor went away")
 
         brain._dispatch = broken
+
+    async def no_wait(s):
+        pass
+
+    brain._blip_sleep = no_wait
     return asyncio.run(brain.run("search for Jev"))
 
 
 def test_brain_names_the_model_when_its_call_fails(monkeypatch):
     result = run_failing(monkeypatch, provider_fails=True)
     assert result.status == "error" and result.failed_model == "fake:scripted"
-    assert result.error == "ConnectError: refused, key [redacted] (llm.example)"
+    # A connection error is a blip: planned once more (a model failure says what to do next), then
+    # the error leads with the next step.
+    detail = "ConnectError: refused, key [redacted] (llm.example)"
+    assert (
+        result.error
+        == f"Check your connection or proxy, then try again. (the model call failed after one retry: {detail})"
+    )
     message = failure_message(result)
-    assert message == "Model call failed (fake:scripted): ConnectError: refused, key [redacted] (llm.example)"
+    assert message == f"Model call failed (fake:scripted): {result.error}"
     assert "verification" not in message
 
 
@@ -177,10 +207,8 @@ def test_a_failure_outside_the_model_is_not_blamed_on_it(monkeypatch):
     assert failure_message(result) == "Task failed: RuntimeError: executor went away"
 
 
-def test_without_verification_only_for_a_done_claim():
+def test_not_finished_only_for_a_done_claim_and_never_its_words():
     for status in ("error", "max_turns", "timeout", "stuck", "stopped"):
-        assert "verification" not in failure_message(RunResult(status, error="x", turns=2))
+        assert "Not finished" not in failure_message(RunResult(status, error="x", turns=2))
     claim = RunResult("unverified", summary="sent", error="model said done but step_done returned no verdict")
-    assert (
-        failure_message(claim) == "Task ended without verification: model said done but step_done returned no verdict"
-    )
+    assert failure_message(claim) == "Not finished: the done check gave no answer"
