@@ -13168,6 +13168,7 @@ class Brain:
         self._log(
             "run_done",
             status=result.status,
+            verified_p=result.verified_p,
             summary=result.summary,
             claim=result.claim,
             turns=turn,
