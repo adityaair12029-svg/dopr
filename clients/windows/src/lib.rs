@@ -23,6 +23,7 @@
 
 pub mod background;
 pub mod brain;
+pub mod cue;
 pub mod frame;
 pub mod hooks;
 pub mod keys;
@@ -150,6 +151,9 @@ fn real(a: &Args, owner_token: Option<String>, mut output: impl FnMut(String)) -
     };
     let backends = win::backends(target, a.mode == freefall_client_core::protocol::Mode::Background)?;
     let monitor = win::monitor::Monitor::start()?;
+    let cue = win::cue::WindowCue::start()
+        .ok()
+        .map(|c| Box::new(c) as Box<dyn freefall_client_core::cue::CueSink>);
     let hooks = RunHooks {
         // Unused without --private (full screen binds nothing).
         target: target.unwrap_or(FAKE_TARGET),
@@ -159,6 +163,7 @@ fn real(a: &Args, owner_token: Option<String>, mut output: impl FnMut(String)) -
         consent: Some(Gate::terminal(a.yes).sharing(disclosure(a))),
         owner_token,
         window_changed: None,
+        cue,
     };
     runner::run_with_output(CLIENT_NAME, a, backends, hooks, output)
 }
@@ -171,6 +176,7 @@ fn real(a: &Args, owner_token: Option<String>, _: impl FnMut(String)) -> Result<
         consent: Some(Gate::terminal(a.yes)),
         owner_token,
         window_changed: None,
+        cue: None,
     };
     Err("the real Windows backends run on Windows only; use --fake here".into())
 }

@@ -12,6 +12,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::backend::{AxAction, Backends, TypedCheck};
+use crate::cue::{CueSink, CueState, CueTracker};
 use crate::lines::{self, Line};
 use crate::media::{self, MediaKind};
 use crate::owner;
@@ -288,6 +289,8 @@ pub struct Client<T: Transport> {
     /// The hold reported in `client.state` while the Private-mode target has
     /// no window on screen: the reason and since when (public #3401).
     frames_held: Option<(String, f64)>,
+    /// Optional on-screen target cue driven by safety/command events.
+    cue: CueTracker,
 }
 
 /// `frames_held` while the Private-mode target has no window on screen. X11
@@ -335,6 +338,7 @@ impl<T: Transport> Client<T> {
             reported_focus: None,
             unread: VecDeque::new(),
             frames_held: None,
+            cue: CueTracker::default(),
         }
     }
 
@@ -353,6 +357,16 @@ impl<T: Transport> Client<T> {
             Ok(Some(m)) => self.unread.push_back(Ok(m)),
             Err(e) => self.unread.push_back(Err(e)),
         }
+    }
+
+    /// Attach an on-screen target-cue sink (defaults to a no-op sink).
+    pub fn set_cue(&mut self, cue: Box<dyn CueSink>) {
+        self.cue.set_sink(cue);
+    }
+
+    /// Current target-cue state.
+    pub fn cue_state(&self) -> &CueState {
+        self.cue.state()
     }
 
     pub fn now(&self) -> f64 {
@@ -646,6 +660,7 @@ impl<T: Transport> Client<T> {
                     self.queue.clear();
                     self.wake = None;
                     self.release_input();
+                    self.cue.clear();
                 }
                 self.labels.push(l.label.clone());
             }
@@ -657,7 +672,16 @@ impl<T: Transport> Client<T> {
                 self.queue.extend(c.cmds.iter().cloned());
                 self.run_queue()?;
             }
+            BrainEvent::SafetyStarted(s) => {
+                let frames = &self.frames;
+                self.cue
+                    .safety_started(s, |seq| frames.iter().find(|(id, _)| *id == seq).map(|(_, m)| *m));
+            }
+            BrainEvent::SafetyFinished(s) => {
+                self.cue.safety_finished(s);
+            }
             BrainEvent::ConfirmRequest(r) => {
+                self.cue.confirm_request(r);
                 let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
                 // The summary is the line asked about: a typed value prints as its length.
                 self.log
@@ -699,7 +723,12 @@ impl<T: Transport> Client<T> {
                     },
                 )?;
             }
-            BrainEvent::TaskUpdated(_) | BrainEvent::Other(_) => {}
+            BrainEvent::TaskUpdated(t) => {
+                if matches!(t.state.as_str(), "done" | "stopped") {
+                    self.cue.clear();
+                }
+            }
+            BrainEvent::Other(_) => {}
         }
         Ok(())
     }
@@ -743,6 +772,7 @@ impl<T: Transport> Client<T> {
         self.last_ran = Some(c.cmd_id.clone());
         self.last_ran_at = Some(Instant::now());
         self.focus_settled = false;
+        self.cue.command_finished(&c.cmd_id, outcome.is_ok());
         let at = self.now();
         match outcome {
             Ok(observed) => CommandResult {
@@ -772,6 +802,22 @@ impl<T: Transport> Client<T> {
         }
         let target = self.binding();
         safety::check_mode(self.cfg.mode, c.mode, self.cfg.drive_consent, target.is_some())?;
+        {
+            let frames = &self.frames;
+            let tables = &self.tables;
+            self.cue.command_started(
+                c,
+                &line,
+                self.cfg.mode,
+                |seq| frames.iter().find(|(id, _)| *id == seq).map(|(_, m)| *m),
+                |table_id, n| {
+                    let (_, els) = tables.iter().find(|(t, _)| t == table_id)?;
+                    let el = els.iter().find(|e| e.n == Some(n))?.clone();
+                    let (_, m) = frames.back()?;
+                    Some((el, *m))
+                },
+            );
+        }
         if line.is_element() {
             return self.run_element(c, &line);
         }
@@ -1122,6 +1168,7 @@ impl<T: Transport> Client<T> {
             }
         };
         let released = self.release_input();
+        self.cue.clear();
         self.wake = None;
         let cmd_ids: Vec<String> = self.queue.drain(..).map(|c| c.cmd_id).collect();
         let at = self.now();
@@ -1204,6 +1251,7 @@ impl<T: Transport> Client<T> {
 /// Exit, an error or a panic: never leave a key or button down.
 impl<T: Transport> Drop for Client<T> {
     fn drop(&mut self) {
+        self.cue.clear();
         let _ = self.release_input();
     }
 }

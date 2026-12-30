@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use crate::backend::Backends;
 use crate::consent;
+use crate::cue::CueSink;
 use crate::disclosure;
 use crate::fakes;
 use crate::owner;
@@ -228,6 +229,8 @@ pub struct RunHooks {
     /// regular check, so a hidden window's hold reaches the brain within a
     /// read, not up to a second later (public #3401). None: regular checks only.
     pub window_changed: Option<WindowChanged>,
+    /// Optional on-screen target cue driven by safety/command events.
+    pub cue: Option<Box<dyn CueSink>>,
 }
 
 /// See [`RunHooks::window_changed`].
@@ -243,6 +246,7 @@ impl RunHooks {
             consent: None,
             owner_token: None,
             window_changed: None,
+            cue: None,
         }
     }
 }
@@ -308,6 +312,9 @@ pub fn run_with_output(
     let windows_probe = a.fake && a.text.is_none() && cfg.platform.as_deref() == Some("windows");
     let mut c = Client::new(cfg, t, backends);
     c.set_user_monitor(hooks.user_events);
+    if let Some(cue) = hooks.cue.take() {
+        c.set_cue(cue);
+    }
     let created = c.start(Duration::from_secs(5))?;
     // The Windows Start menu check shows its stdout: only the missing key
     // hint, nothing else, and like any bare launch it sends no frame.
