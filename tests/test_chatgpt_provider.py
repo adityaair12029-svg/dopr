@@ -921,6 +921,61 @@ def test_plugin_servers_seen_without_the_disable_flags_would_break_the_launch(co
     asyncio.run(go(argv))  # the real command line starts and passes the MCP check
 
 
+def _cli_checks(codex):
+    return sum(1 for e in codex.entries() if "mcp" in e.get("argv", []) and "list" in e["argv"])
+
+
+def test_the_lockdown_check_runs_once_per_codex_settings(codex, monkeypatch):
+    home = codex.home / "codex-home"
+    home.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    first = chatgpt.cached_launch_argv(codex.exe)
+    assert chatgpt.cached_launch_argv(codex.exe) == first and _cli_checks(codex) == 1
+    (home / "config.toml").write_text('[mcp_servers.new]\ncommand = "x"\n', encoding="utf-8")  # a server was added
+    chatgpt.cached_launch_argv(codex.exe)
+    assert _cli_checks(codex) == 2
+    os.utime(codex.exe, ns=(1, 1))  # Codex was updated
+    chatgpt.cached_launch_argv(codex.exe)
+    chatgpt.cached_launch_argv(codex.exe)
+    assert _cli_checks(codex) == 3
+
+
+def test_settings_that_cannot_be_read_are_checked_every_time(codex, monkeypatch):
+    def unreadable(_):
+        raise PermissionError("no")
+
+    monkeypatch.setattr(chatgpt, "launch_state", unreadable)
+    chatgpt.cached_launch_argv(codex.exe)
+    chatgpt.cached_launch_argv(codex.exe)
+    assert _cli_checks(codex) == 2
+
+
+def test_a_failed_lockdown_check_is_not_remembered(codex):
+    codex.mode("no-shell-feature")
+    with pytest.raises(ProviderError):
+        chatgpt.cached_launch_argv(codex.exe)
+    codex.mode("lines")
+    assert chatgpt.cached_launch_argv(codex.exe)[1] == "app-server"
+
+
+def test_a_running_codex_whose_mcp_server_came_on_is_closed(codex, monkeypatch):
+    argv = chatgpt.launch_argv(codex.exe)
+
+    async def go():
+        client = await chatgpt.shared_client(argv, None)
+        assert await chatgpt.shared_client(argv, None) is client
+
+        async def on(*_):
+            raise ProviderError("the Codex MCP server 'new' is still on")
+
+        monkeypatch.setattr(chatgpt, "verify_no_mcp", on)
+        with pytest.raises(ProviderError, match="still on"):
+            await chatgpt.shared_client(argv, None)
+        assert client.closed and not chatgpt._CLIENTS
+
+    asyncio.run(go())
+
+
 def test_a_codex_that_cannot_turn_off_the_shell_is_refused(codex, monkeypatch):
     codex.mode("no-shell-feature")
     with pytest.raises(ProviderError, match="cannot turn off shell_tool"):

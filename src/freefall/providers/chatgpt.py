@@ -886,6 +886,46 @@ def launch_argv(codex: str, run: Callable[..., Any] = _run) -> list[str]:
     return argv
 
 
+# Settings files that decide which MCP servers and features Codex has.
+_CODEX_SETTINGS = ("config.toml", "managed_config.toml", "requirements.toml")
+_LAUNCH_CACHE: dict[str, tuple[tuple, list[str]]] = {}
+
+
+def launch_state(codex: str) -> tuple:
+    """What `launch_argv` depends on: this Codex and each of its settings files,
+    by identity, size and change time. A missing file counts too, so creating
+    one is a change."""
+    env = child_env(codex)
+    home = Path(env.get("CODEX_HOME") or Path.home() / ".codex")
+    files = [Path(os.path.realpath(codex)), *(d / f for d in (home, Path("/etc/codex")) for f in _CODEX_SETTINGS)]
+    out = []
+    for f in files:
+        try:
+            st = f.stat()
+            out.append((str(f), st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+        except FileNotFoundError:
+            out.append((str(f), None))
+    return tuple(out)
+
+
+def cached_launch_argv(codex: str) -> list[str]:
+    """`launch_argv`, run again only when Codex or its settings changed. It
+    starts the Codex CLI twice (about 2 s with many MCP servers), and every
+    question makes a new provider. Settings that cannot be read are never
+    cached. The running app-server is still asked before each use (_client)."""
+    try:
+        state = launch_state(codex)
+    except OSError:
+        return launch_argv(codex)
+    hit = _LAUNCH_CACHE.get(codex)
+    if hit is not None and hit[0] == state:
+        return list(hit[1])
+    argv = launch_argv(codex)
+    # `state` was read first: a change made during the check is seen next time.
+    _LAUNCH_CACHE[codex] = (state, list(argv))
+    return argv
+
+
 def disabled_mcp_servers(argv: Sequence[str]) -> set[str]:
     """The MCP server names `launch_argv` turned off."""
     return {
@@ -1191,6 +1231,12 @@ async def shared_client(
     async with _LOCKS[key][1]:
         client = _CLIENTS.get(key)
         if client is not None and not client.closed and client.loop is loop:
+            try:
+                await verify_no_mcp(client, disabled_mcp_servers(argv))  # a few ms
+            except ProviderError:  # a cancelled question keeps the shared server
+                _CLIENTS.pop(key, None)
+                await client.close()
+                raise
             return client
         if client is not None:
             # Replaced without close(): a dead app-server leaves the exit list.
@@ -1303,7 +1349,7 @@ class ChatGPTProvider:
         if self._argv is None:
             if not self.codex_bin:
                 raise ProviderError(ownership_issue() or INSTALL_HINT)
-            self._argv = launch_argv(self.codex_bin)
+            self._argv = cached_launch_argv(self.codex_bin)
         return self._argv
 
     async def _client(self) -> CodexClient:
