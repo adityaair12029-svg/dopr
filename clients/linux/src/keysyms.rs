@@ -53,8 +53,11 @@ const NAMED: &[(&str, u32)] = &[
 
 pub const ESCAPE: u32 = 0xff1b;
 
-/// Modifier keysyms: drive input must not start while the user holds one.
-pub const MODIFIERS: [u32; 8] = [0xffe1, 0xffe2, 0xffe3, 0xffe4, 0xffe9, 0xffea, 0xffeb, 0xffec];
+/// Modifier keysyms, AltGr (ISO_Level3_Shift and Mode_switch) included:
+/// drive input must not start while the user holds one.
+pub const MODIFIERS: [u32; 10] = [
+    0xffe1, 0xffe2, 0xffe3, 0xffe4, 0xffe9, 0xffea, 0xffeb, 0xffec, 0xfe03, 0xff7e,
+];
 
 /// A keysym for one character: Latin-1 maps to itself, the rest of Unicode
 /// to 0x0100_0000 + code point (the X convention).
@@ -153,5 +156,7 @@ mod tests {
         assert_eq!(keysym("rightctrl"), Ok(0xffe4));
         assert_eq!(keysym("rightalt"), Ok(0xffea));
         assert_eq!(keysym("rightwin"), Ok(0xffec));
+        assert!(MODIFIERS.contains(&0xfe03), "AltGr as ISO_Level3_Shift");
+        assert!(MODIFIERS.contains(&0xff7e), "AltGr as Mode_switch");
     }
 }
