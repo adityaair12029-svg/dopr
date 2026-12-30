@@ -39,6 +39,9 @@ everyday name, `open "Calculator"` for `CalculatorApp`) answers
 `already-open` while that process runs, instead of a refusal.
 Esc twice stops everything.
 
+`--private` also takes the usual name of a common app when its executable has
+another one, e.g. `Word` for WINWORD.EXE or `Calculator` for CalculatorApp.exe.
+
 Command results and replies go to stdout. The exit status is 0 when the task
 is done, when you stopped it with Esc twice, or when there was no `--text`
 (a connection check); 1 when the brain stopped the task, `--seconds` ran out
