@@ -1450,13 +1450,26 @@ class LiveAgent:
         failed = any(o.startswith("busy") or "denied" in o or "error" in o or "not drawn" in o for o in out)
         return {"ok": not failed, "done": out}
 
+    def _held_error(self) -> str:
+        msg = getattr(self.s, "held_message", None)
+        out = msg() if callable(msg) else None
+        return out if isinstance(out, str) else "held: screen frames are held"
+
     async def tool_check(self, question: str = "") -> dict:
-        if self.last_act_t is not None:
-            # look at a frame taken after the last action
-            await self.s.ring.wait_for(lambda f: f.t > self.last_act_t + 0.15, timeout=1.2)
         frame = self.s.ring.newest()
+        if frame is not None and self.frame_held(frame):
+            return {"ok": False, "error": self._held_error()}
+        if self.last_act_t is not None:
+            # look at a frame taken after the last action, or stop waiting if a hold begins
+            await self.s.ring.wait_for(
+                lambda f: getattr(self.s, "frames_held", None) is not None or f.t > self.last_act_t + 0.15,
+                timeout=1.2,
+            )
+            frame = self.s.ring.newest()
         if frame is None:
             return {"ok": False, "error": "no screen frame"}
+        if self.frame_held(frame):
+            return {"ok": False, "error": self._held_error()}
         q = Question(name="check", kind="predicate", instructions=question or "Is the task done?")
         async with asyncio.timeout(8):
             answers = await self.decider.decide([q], images=[frame])
