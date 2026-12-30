@@ -17,8 +17,12 @@ THIS_COMPUTER = "this Mac" if sys.platform == "darwin" else "this computer"
 
 
 def local_platform() -> str:
-    """The brain's own OS: Windows when it runs there, else macOS."""
-    return "windows" if sys.platform == "win32" else "macos"
+    """The brain's own OS. A client that names no platform gets this."""
+    if sys.platform == "win32":
+        return "windows"
+    if sys.platform.startswith("linux"):
+        return "linux"
+    return "macos"
 
 
 def resolve_platform(platform: str | None) -> str:
@@ -27,3 +31,8 @@ def resolve_platform(platform: str | None) -> str:
     if platform not in PLATFORMS:
         raise ValueError(f"unknown platform {platform!r}")
     return platform
+
+
+def display_unit(platform: str | None = None) -> str:
+    """macOS sizes a display in points. Windows and Linux captures are pixels."""
+    return "pt" if resolve_platform(platform) == "macos" else "px"

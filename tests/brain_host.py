@@ -9,6 +9,7 @@ its own OS (platforms.local_platform, the default when a client names none)
 and key names (act/keys.py reads "delete" as forward delete on Windows). Gate
 and hold tests set both with `as_brain_host`, so a macOS shortcut test checks
 the same thing on a Mac, Linux and Windows runner (tests/conftest.py checks it).
+The host OS is the real `local_platform` for that `sys.platform`.
 """
 
 from __future__ import annotations
@@ -30,9 +31,9 @@ def as_brain_host(monkeypatch, platform: str) -> None:
 
     name = SYS_PLATFORM[platform]
     monkeypatch.setattr(sys.modules[__name__], "HOST", platform)
-    own = "windows" if name == "win32" else "macos"  # as platforms.local_platform decides
-    monkeypatch.setattr(keys, "sys", types.SimpleNamespace(platform=name))
-    monkeypatch.setattr(platforms, "local_platform", lambda: own)
+    host = types.SimpleNamespace(platform=name)
+    monkeypatch.setattr(keys, "sys", host)
+    monkeypatch.setattr(platforms, "sys", host)
 
 
 def pinned() -> bool:

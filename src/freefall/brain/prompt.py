@@ -431,6 +431,7 @@ def build_context(
     menu_bar: list[str] | None = None,
     guide: bool = False,
     app_notes: tuple[str, list[str]] | None = None,
+    platform: str | None = None,
     confirmed_names: bool = False,
 ) -> str:
     d = frame.display
@@ -451,7 +452,7 @@ def build_context(
             lines.extend(f"- {line}" for line in app_lines)
     screen = f"Screenshot: {frame.width}x{frame.height} px"
     if d is not None:
-        unit = "px" if local_platform() == "windows" else "pt"  # the brain's own capture on Windows
+        unit = platforms.display_unit(platform)
         screen += f" of display {d.display_id} ({d.width_pt:.0f}x{d.height_pt:.0f} {unit})"
     if grid:
         screen += "; write every X Y on the 0-1000 grid"

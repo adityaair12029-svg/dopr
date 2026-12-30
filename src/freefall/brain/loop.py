@@ -9097,6 +9097,7 @@ class Brain:
             app_notes=self.app_notes.for_app(self.notes_app(), windows=resolve_platform(self.cfg.platform) == "windows")
             if self.app_notes
             else None,
+            platform=self.cfg.platform,
         )
         context = build_context(**parts)
         anchor_context = build_context(**{**parts, "feedback": []}) if (reanchoring and parts["feedback"]) else context
