@@ -459,6 +459,8 @@ class Config:
     kept_local: list[str] = field(default_factory=list, repr=False, compare=False)
     # How the app's planner choice and the user's config met (`_app_provider`).
     provider_note: str = field(default="", repr=False, compare=False)
+    # Source labels only. Record the winning layer even if two values match.
+    provider_source: str = field(default="built-in default", repr=False, compare=False)
 
     # ---- secrets (never stored, read from env at call time) ----
     def api_key(self, vendor: str) -> str | None:
@@ -530,7 +532,7 @@ class Config:
 
     def public_dict(self) -> dict[str, Any]:
         """Config for logs. Contains env var names only, never values."""
-        out = {f.name: getattr(self, f.name) for f in fields(self)}
+        out = {f.name: getattr(self, f.name) for f in fields(self) if f.name != "provider_source"}
         out["named"] = sorted(self.named)  # JSON has no sets
         return out
 
@@ -631,7 +633,7 @@ def _checked_key_envs(value: Any) -> dict[str, list[str]]:
     return {vendor: list(envs) for vendor, envs in value.items()}
 
 
-INTERNAL_FIELDS = frozenset({"named", "kept_local", "provider_note"})
+INTERNAL_FIELDS = frozenset({"named", "kept_local", "provider_note", "provider_source"})
 # Every key a config file can set that the working-directory file may not.
 CWD_CONFIG_UNTRUSTED = (
     frozenset({f.name for f in fields(Config)} - INTERNAL_FIELDS) | {"keys"} | _CWD_CONFIG_REFUSED
@@ -811,6 +813,7 @@ def _app_provider(cfg: Config, app: str, user_named: bool) -> None:
             "service, so the app's choice is used (change it in Settings > Models)"
         )
     cfg.provider = app
+    cfg.provider_source = "app"
 
 
 def load_config(
@@ -848,6 +851,8 @@ def load_config(
                 data = _only_adds_exclusions(cfg, _untrusted(data))
             applied = _apply(cfg, data)
             named |= applied
+            if "provider" in applied:
+                cfg.provider_source = "--config" if path is not None else "user config"
             if "risk_threshold" in applied:
                 threshold_from = f"the config file {p}"
         except (OSError, ValueError) as exc:
@@ -863,6 +868,8 @@ def load_config(
         if raw is not None and not isinstance(getattr(cfg, f.name), dict):
             current = False if f.name in PLATFORM_BOOLS else getattr(cfg, f.name)
             setattr(cfg, f.name, _coerce(current, raw, env))
+            if f.name == "provider":
+                cfg.provider_source = f"{env} (overrides {cfg.provider_source})" if "provider" in named else env
             named.add(f.name)
             if f.name == "risk_threshold":
                 threshold_from = env
@@ -873,6 +880,8 @@ def load_config(
     if overrides:
         applied = _apply(cfg, {k: v for k, v in overrides.items() if v is not None})
         named |= applied
+        if "provider" in applied:
+            cfg.provider_source = "--provider"
         if "risk_threshold" in applied:
             threshold_from = "an override"
     if app_provider and not (overrides or {}).get("provider"):

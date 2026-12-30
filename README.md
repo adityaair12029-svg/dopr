@@ -230,6 +230,8 @@ For the command line only, grant Screen Recording, Accessibility and Input Monit
 freefall doctor
 ```
 
+If editing the planner in a config file has no effect, run `freefall doctor --provider-source` with the same `--config` option. It shows where the CLI got its planner setting, including an override by `FREEFALL_PROVIDER`. This check prints no setting values and skips device, account and network probes.
+
 For a local Ollama model, `doctor` also tells you when the server lists other models but omits your configured model. Use `ollama list` to check the model name and tag.
 
 Dry run on your real screen. It prints the commands and the OS events they would cause, and injects nothing:

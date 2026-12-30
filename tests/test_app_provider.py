@@ -9,6 +9,7 @@ import asyncio
 import httpx
 import pytest
 
+from freefall import cli, config
 from freefall.cli import build_parser, cmd_serve
 from freefall.config import load_config
 from freefall.providers import _http
@@ -51,6 +52,86 @@ def test_the_environment_counts_as_the_users_choice(tmp_path, monkeypatch):
     monkeypatch.setenv("FREEFALL_PROVIDER", "ollama:llava:13b")
     cfg = load_config(config_file(tmp_path, MINIMAL), app_provider=APP_DEFAULT)
     assert cfg.provider == "ollama:llava:13b"
+
+
+def test_doctor_explains_an_inherited_planner_even_before_the_file_changes(tmp_path, monkeypatch):
+    path = config_file(tmp_path, 'provider = "ollama:first"\n')
+    assert not any("FREEFALL_PROVIDER" in line for line in cli.doctor_notes(load_config(path)))
+    monkeypatch.setenv("FREEFALL_PROVIDER", "ollama:first")
+    for model in ("first", "second"):
+        config_file(tmp_path, f'provider = "ollama:{model}"\n')
+        cfg = load_config(path)
+        assert cfg.provider == "ollama:first"
+        assert any("FREEFALL_PROVIDER" in line and "--config" in line for line in cli.doctor_notes(cfg))
+
+
+@pytest.mark.parametrize(
+    ("contents", "environment", "source"),
+    [
+        (None, False, "built-in default"),
+        ('provider = "ollama:private"', False, "user config"),
+        (None, True, "FREEFALL_PROVIDER"),
+        ('provider = "ollama:private"', True, "FREEFALL_PROVIDER (overrides user config)"),
+    ],
+)
+def test_offline_provider_source(tmp_path, monkeypatch, capsys, contents, environment, source):
+    monkeypatch.chdir(tmp_path)
+    user = tmp_path / "user.toml"
+    monkeypatch.setattr(config, "CONFIG_PATHS", [user, config.CWD_CONFIG])
+    if contents:
+        user.write_text(contents, encoding="utf-8")
+    if environment:
+        monkeypatch.setenv("FREEFALL_PROVIDER", "ollama:private")
+    for name in ("_perm_checks", "agent_accounts_check", "_local_servers", "_port_open", "_ping"):
+        monkeypatch.setattr(cli, name, lambda *args: pytest.fail("unexpected probe"))
+    assert cli.main(["doctor", "--provider-source"]) == 0
+    captured = capsys.readouterr()
+    assert captured.out.strip() == f"Planner source: {source}"
+    assert not captured.err
+
+
+def test_source_report_distinguishes_selected_overridden_and_missing_files(tmp_path, monkeypatch, capsys):
+    path = config_file(tmp_path, 'provider = "ollama:file-only"\n')
+    args = ["doctor", "--config", str(path), "--provider-source"]
+    assert cli.main(args) == 0
+    assert capsys.readouterr().out.strip() == "Planner source: --config"
+    monkeypatch.setenv("FREEFALL_PROVIDER", "ollama:env-only")
+    assert cli.main(args) == 0
+    assert capsys.readouterr().out.strip() == "Planner source: FREEFALL_PROVIDER (overrides --config)"
+    path.unlink()
+    assert cli.main(args) == 2
+    assert "missing" in capsys.readouterr().err.lower()
+
+
+def test_untrusted_config_cannot_claim_the_planner_source(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(config, "CONFIG_PATHS", [config.CWD_CONFIG])
+    config.CWD_CONFIG.write_text('provider = "ollama:untrusted"\nprovider_source = "invented"\n')
+    monkeypatch.setenv("FREEFALL_PROVIDER_SOURCE", "invented")
+    assert cli.main(["doctor", "--provider-source"]) == 0
+    captured = capsys.readouterr()
+    assert captured.out.strip() == "Planner source: built-in default"
+    assert "untrusted" not in captured.err and "invented" not in captured.err
+
+
+def test_flag_and_app_choices_do_not_keep_a_shadowed_environment_note(tmp_path, monkeypatch):
+    monkeypatch.setenv("FREEFALL_PROVIDER", "ollama:private")
+    path = config_file(tmp_path, MINIMAL)
+    for cfg in (load_config(path, {"provider": "ollama:flag"}), load_config(path, app_provider="fake:demo")):
+        assert not any("FREEFALL_PROVIDER" in line for line in cli.doctor_notes(cfg))
+        assert "provider_source" not in cfg.public_dict()
+
+
+def test_provider_source_never_echoes_config_diagnostics(tmp_path, monkeypatch, capsys):
+    path = config_file(tmp_path, 'provider = "ollama:private-value"\nreasoning_effort = "unsupported-effort"\n')
+    args = ["doctor", "--config", str(path), "--provider-source"]
+    assert cli.main(args) == 0
+    out = capsys.readouterr()
+    assert out.out.strip() == "Planner source: --config" and not out.err
+    monkeypatch.setenv("FREEFALL_FPS", "private-value")
+    assert cli.main(args) == 2
+    out = capsys.readouterr()
+    assert not out.out and "cannot determine" in out.err and "private" not in out.err
 
 
 def test_a_config_model_on_another_service_does_not_replace_the_app_choice(tmp_path):

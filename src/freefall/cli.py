@@ -751,6 +751,8 @@ def _model_fixes(
 def doctor_notes(cfg: Config) -> list[str]:
     """Things that work but could be better. Not problems."""
     notes = []
+    if cfg.provider_source.startswith("FREEFALL_PROVIDER"):
+        notes.append(f"Planner source: {cfg.provider_source}. Unset FREEFALL_PROVIDER to use the file or default.")
     if not _vendor_has_key(cfg, cfg.decider):
         # The variables this checker reads (GEMINI_API_KEY for gemini-decision;
         # each missing half's for split:).
@@ -962,6 +964,23 @@ def _port_open(host: str, port: int) -> bool:
 
 
 def cmd_doctor(args) -> int:
+    if args.provider_source:
+        # Normal config warnings and errors can contain values. This report
+        # is safe to share and must stop before device, account or network checks.
+        from contextlib import redirect_stderr
+        from io import StringIO
+
+        try:
+            with redirect_stderr(StringIO()):
+                cfg = load_config(args.config)
+        except ConfigError as exc:
+            if isinstance(exc.__cause__, FileNotFoundError):
+                print("error: selected config file is missing", file=sys.stderr)
+            else:
+                print("error: cannot determine planner source. Check the configuration.", file=sys.stderr)
+            return 2
+        print(f"Planner source: {cfg.provider_source}")
+        return 0
     cfg = _config_from_args(args)
     print(f"freefall {__version__} doctor\n")
     print_report(f"Permissions of {_host_app()}, the app that runs this terminal (only for freefall run here):")
@@ -1890,6 +1909,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     d = sub.add_parser("doctor", help="check permissions, keys and providers")
     common(d)
+    d.add_argument(
+        "--provider-source", action="store_true", help="only show where the planner was set, without values or probes"
+    )
     d.add_argument("--ping", action="store_true", help="send a tiny request to each provider with a key")
     d.add_argument("--ping-spec", action="append", help="provider spec to ping (repeatable)")
     d.add_argument("--stt", help="check this speech-to-text spec instead of the configured one (e.g. whisper-local)")
