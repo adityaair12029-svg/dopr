@@ -47,17 +47,38 @@ public enum Disclosure {
     }
 
     /// The planner's recipient as people read it: "OpenAI", or for a router
-    /// that passes the request on, "OpenRouter (Google model)".
-    public static func plannerName(provider: String, model: String?) -> String? {
-        guard let company = company(vendor: BrainLaunch.provider(named: provider).vendor) else { return nil }
+    /// that passes the request on, "OpenRouter (Google model)". With the
+    /// config.toml choice, the effective planner and gateway are resolved first.
+    public static func plannerName(provider: String, model: String?,
+                                   configPlan: BrainLaunch.ConfigPlan? = nil) -> String? {
+        if let configPlan {
+            switch configPlan {
+            case .ready(let p): return p.recipient
+            case .missing, .invalid: return "the planner in config.toml"
+            }
+        }
+        let p = BrainLaunch.provider(named: provider)
+        if p.fromConfigFile { return "the planner in config.toml" }
+        guard let company = company(vendor: p.vendor) else { return nil }
         guard let model, let routed = modelCompany(model), routed != company else { return company }
         return "\(company) (\(routed) model)"
     }
 
     /// Plain-language planner line for the first-run consent sheet so users
     /// see the active model (GPT-6.1 Terra by default) before agreeing.
-    public static func plannerModelLine(provider: String, model: String?) -> String {
+    public static func plannerModelLine(provider: String, model: String?,
+                                        configPlan: BrainLaunch.ConfigPlan? = nil) -> String {
         let p = BrainLaunch.provider(named: provider)
+        if p.fromConfigFile {
+            guard let planner = configPlan?.planner else {
+                return "Model: from config.toml (not configured yet)."
+            }
+            let resolved = planner.model
+            let short = (resolved.split(separator: "/").last.map(String.init) ?? resolved).lowercased()
+            let label = short == "gpt-6.1-terra" ? "GPT-6.1 Terra (\(resolved))" : resolved
+            let dest = plannerName(provider: provider, model: model, configPlan: configPlan) ?? "config.toml"
+            return "Model: \(label) via \(dest)."
+        }
         let resolved = p.resolvedModel(model)
         if p.scripted {
             return "Model: Demo (scripted on this Mac; no frames are sent)."
@@ -154,14 +175,15 @@ public enum Disclosure {
     /// `brainURL`: where the brain itself runs, named with `brainRecipient`.
     public static func recipients(provider: String, model: String? = nil, liveProvider: String?, openAIKey: Bool,
                                   localBaseURL: String? = nil, voiceLocal: Bool = false,
+                                  configPlan: BrainLaunch.ConfigPlan? = nil,
                                   decider: String? = nil,
                                   brainSpecs: [String] = [], baseURL: (String) -> String? = { _ in nil },
                                   screenSpecs: [String] = [], screenLocal: Bool? = nil,
                                   brainURL: URL? = nil) -> [String] {
         var out: [String] = []
         func add(_ name: String?) { if let name, !out.contains(name) { out.append(name) } }
-        add(plannerName(provider: provider, model: model))
-        if BrainLaunch.provider(named: provider).vendor == "ollama" {
+        add(plannerName(provider: provider, model: model, configPlan: configPlan))
+        if configPlan == nil, BrainLaunch.provider(named: provider).vendor == "ollama" {
             add(localModelRecipient(model: model, baseURL: localBaseURL))
         }
         if !voiceLocal, let live = liveProvider, let vendor = live.split(separator: ":").first {
@@ -377,7 +399,14 @@ public enum Disclosure {
     /// Who receives per-app notes: the planner only (they go into its prompt),
     /// named as in `recipients`; for the Local model, its server when that is
     /// not on this Mac. nil: they stay on this Mac.
-    public static func notesRecipient(provider: String, model: String?, localBaseURL: String?) -> String? {
+    public static func notesRecipient(provider: String, model: String?, localBaseURL: String?,
+                                      configPlan: BrainLaunch.ConfigPlan? = nil) -> String? {
+        if let configPlan {
+            switch configPlan {
+            case .ready(let p): return p.recipient
+            case .missing, .invalid: return "the planner in config.toml"
+            }
+        }
         if BrainLaunch.provider(named: provider).vendor == "ollama" {
             return localModelRecipient(model: model, baseURL: localBaseURL)
         }
@@ -403,10 +432,11 @@ public enum Disclosure {
     /// Turning Live on later asks again with it named (`Consent`).
     public static func firstRun(provider: String, model: String?, liveProvider: String, liveOn: Bool,
                                 openAIKey: Bool, localBaseURL: String? = nil, voiceLocal: Bool = false,
-                                memoryOn: Bool = false, decider: String? = nil) -> String {
+                                memoryOn: Bool = false, configPlan: BrainLaunch.ConfigPlan? = nil,
+                                decider: String? = nil) -> String {
         firstRun(recipients: recipients(provider: provider, model: model, liveProvider: liveOn ? liveProvider : nil,
                                         openAIKey: openAIKey, localBaseURL: localBaseURL, voiceLocal: voiceLocal,
-                                        decider: decider),
+                                        configPlan: configPlan, decider: decider),
                  voiceLocal: voiceLocal, memoryOn: memoryOn, provider: provider, model: model)
     }
 
