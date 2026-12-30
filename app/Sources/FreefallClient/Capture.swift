@@ -73,6 +73,9 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     public let options: CaptureOptions
     let clock: SessionClock
     let onFrame: (CapturedFrame) -> Void
+    // Permission evidence only. Password masking can hold the outgoing frame.
+    var onPixels: (() -> Void)?
+    private var lastEvidence = -Double.infinity
     public var onError: ((String) -> Void)?
     /// The stream stopped: the system stopped it (its display slept, was
     /// unplugged or replaced) or the user did (`stoppedByUser`). Not called
@@ -768,6 +771,10 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         CVPixelBufferUnlockBaseAddress(pb, .readOnly)
         guard let grid else { return }
+        if clock.now() - lastEvidence >= 1 {
+            lastEvidence = clock.now()
+            onPixels?()
+        }
         let changed = gate.feed(grid, width: w, height: h)
         if changed != nil || forceEmit || clock.now() - lastSent >= options.heartbeat {
             // An empty rect marks a heartbeat: same picture, nothing to re-check.

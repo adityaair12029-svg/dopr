@@ -135,6 +135,8 @@ public final class ClientSession {
     public var events = SessionEvents()
     public let clock = SessionClock()
     public let executor: Executor
+    public var stepInterval: TimeInterval = 0
+    private var lastAction = -Double.infinity
     public let connection: BrainConnection
     public let overlay: OverlayController?
     public private(set) var sessionID: String?
@@ -455,7 +457,11 @@ public final class ClientSession {
 
     /// One Esc: stop talking and wipe the drawings (the brain hears it).
     /// Esc twice still stops everything.
+    public var onSessionStop: (() -> Void)?
+    public var onVoiceCancel: (() -> Void)?
+
     func escapePressed() {
+        onVoiceCancel?()
         stopSpeaking()
         overlay?.model.clearInk()
         overlay?.drawing.store.clear(byUser: true)
@@ -464,6 +470,9 @@ public final class ClientSession {
     /// What this client tells the brain it can do.
     var capabilities: [String] {
         var c = Freefall.capabilities
+        if config.captureEnabled && config.captureMode == .screen && !config.isPrivate && config.targetApp == nil {
+            c.append("ax.visible")
+        }
         if overlay != nil {
             c.append("say.stream")  // the bubble shows a say line's words as they stream
             c.append("draw")
@@ -532,6 +541,7 @@ public final class ClientSession {
     }
 
     public func close() {
+        onVoiceCancel?()
         stopped = true
         closed = true
         cancelOnDeviceSpeech()
@@ -628,6 +638,12 @@ public final class ClientSession {
             DispatchQueue.main.async {
                 self?.noteScreenFrame()
                 self?.sendFrame(f)
+            }
+        }
+        c.onPixels = { [weak self, weak c] in
+            DispatchQueue.main.async {
+                guard let self, let c, self.capturer === c, !c.stopped else { return }
+                self.noteScreenFrame()
             }
         }
         c.seq = max(c.seq, lastFrameSeq)
@@ -923,9 +939,11 @@ public final class ClientSession {
 
     /// `replay: true` (History's replay) asks the brain to start it as a
     /// model task: the title may be model text, so it is never remembered.
-    public func sendText(_ text: String, replay: Bool = false) {
+    public func sendText(_ text: String, replay: Bool = false, toLive: Bool = false) {
         resumeInput()
-        send(EventType.inputTextAppend, InputTextAppend(text: text, replay: replay ? true : nil))
+        var request = InputTextAppend(text: text, replay: replay ? true : nil)
+        if toLive { request.live = true }
+        send(EventType.inputTextAppend, request)
     }
 
     public func sendAudio(_ chunk: Data, seq: UInt32) {
@@ -944,6 +962,7 @@ public final class ClientSession {
 
         func begin(keeping on: Bool) { lock.withLock { pcm = Data(); keeping = on } }
         func end() { lock.withLock { keeping = false } }
+        func discardFinished() { lock.withLock { if !keeping { pcm = Data() } } }
         func keep(_ chunk: Data) {
             lock.withLock {
                 if keeping, pcm.count + chunk.count <= SpeechFallback.maxBytes { pcm.append(chunk) }
@@ -995,6 +1014,7 @@ public final class ClientSession {
             overlay?.model.say(SpeechFallback.notice)
         }
         resumeInput()
+        if stateTimer != nil { publishState(force: true) }
         send(EventType.inputTextAppend, InputTextAppend(text: text, spoken: true))
     }
 
@@ -1007,10 +1027,56 @@ public final class ClientSession {
     /// Push to talk released. Carries the pointer at that moment, so a spoken
     /// "click" (an instant command) lands where the user points. Typed text
     /// carries none: the pointer is then on the popover, not on the app.
-    public func endAudio() {
+    public var voiceFolders: VoiceFolders?
+    private var draftApp: DraftApp?
+    private var creatingDraft: Bool { draftApp != nil }
+    private var instantOpen = false
+    public var chromeFollowUp = false
+    private var tabTarget: NSRunningApplication?
+    private var chromeTab = false
+    private var dictating = false
+    private var voiceApp: NSRunningApplication?
+
+    public func retrySpoken(_ text: String) {
+        voiceApp = Apps.frontmost
+        resumeInput()
+        if stateTimer != nil { publishState(force: true) }
+        send(EventType.inputTextAppend, InputTextAppend(text: text, spoken: true))
+    }
+
+    private struct AudioEnd: Encodable {
+        let pointer: ClientState.Point
+        let answer_to: String?
+        let retry_dictation: String?
+        let reminders_front: Bool?
+        let chrome_target: String?
+        let measure_voice: Bool?
+    }
+
+    public func endAudio(retryDictation: String? = nil, answerTo: String? = nil) {
+        let front = Apps.frontmost
+        voiceApp = front
         talk.end()
+        // Refresh even an unchanged field. The first report after a click can
+        // arrive before the safety gate accepts focus evidence.
+        if stateTimer != nil { publishState(force: true) }
         let p = Displays.pointer
-        send(EventType.inputAudioEnd, ["pointer": ClientState.Point(x: Double(p.x).rounded(), y: Double(p.y).rounded())])
+        // Background keyboard input follows the last opened/clicked app,
+        // which can differ from the visible front app. Never guess from text.
+        tabTarget = nil
+        if config.mode == .background, config.targetApp == nil, !config.isPrivate, !busy,
+           executor.launchingPath == nil, let pid = executor.lastPID ?? front?.processIdentifier, let app = NSRunningApplication(processIdentifier: pid),
+           app.bundleIdentifier == "com.google.Chrome" {
+            tabTarget = app
+        }
+        let current = chromeFollowUp || tabTarget?.processIdentifier == front?.processIdentifier
+        send(EventType.inputAudioEnd, AudioEnd(
+            pointer: ClientState.Point(x: Double(p.x).rounded(), y: Double(p.y).rounded()),
+            answer_to: answerTo,
+            retry_dictation: retryDictation,
+            reminders_front: config.isPrivate ? nil : front?.bundleIdentifier?.lowercased() == "com.apple.reminders",
+            chrome_target: tabTarget == nil ? nil : (current ? "current" : "explicit"),
+            measure_voice: UserDefaults.standard.bool(forKey: "FreefallVoiceTiming") ? true : nil))
     }
 
     public func taskAction(_ type: String, id: String) { send(type, ["task_id": id]) }
@@ -1236,6 +1302,29 @@ public final class ClientSession {
         // A session with a target app answers about that target only (in
         // Private mode, the process the capture is bound to); the query's own
         // `app` is ignored.
+        if q.visible_controls == true {
+            guard capabilities.contains("ax.visible"), let mapping = latest, !stopped,
+                  framesHeld == nil, lastCaptureFailure == nil else { return }
+            let ticket = generation
+            let front = AXSearch.app(target: nil)
+            if executor.mode == .background, executor.targetApp == nil, let pid = front?.processIdentifier {
+                work.async { [weak self] in
+                    guard self?.generation == ticket else { return }
+                    SecureFieldMask.requestBrowserTree(pid)
+                }
+            }
+            axWork.async { [weak self] in
+                let controls = AXSearch.visibleControls(front, mapping: mapping)
+                DispatchQueue.main.async {
+                    guard let self, self.generation == ticket, !self.stopped, self.latest == mapping,
+                          self.framesHeld == nil, self.lastCaptureFailure == nil,
+                          let front, front.processIdentifier == Apps.frontmost?.processIdentifier else { return }
+                    self.send(EventType.axResult, AXResult(queryID: q.query_id, app: front.localizedName,
+                                                           elements: controls, frame: [mapping.shotW, mapping.shotH]))
+                }
+            }
+            return
+        }
         let target = config.targetApp ?? q.app
         let bound = config.isPrivate ? capturer?.bound : nil
         let mapping = latest
@@ -1816,7 +1905,11 @@ public final class ClientSession {
     public private(set) var lastScreenFrameAt: Date?
 
     /// Called on the main queue for every captured screen frame.
+    public var onCaptureRecovered: (() -> Void)?
+
     public func noteScreenFrame(at date: Date = Date()) {
+        let resumed = !InputReadiness.framesSeen(lastFrame: lastScreenFrameAt, now: date)
+        defer { if resumed { onCaptureRecovered?() } }
         lastScreenFrameAt = date
     }
 
@@ -2083,7 +2176,7 @@ public final class ClientSession {
         // Only on change, and the pointer only coarsely, to keep traffic low.
         var coarse = s
         coarse.pointer = .init(x: (p.x / 50).rounded() * 50, y: (p.y / 50).rounded() * 50)
-        guard coarse != lastState else { return }
+        guard force || coarse != lastState else { return }
         lastState = coarse
         var data = (try? JSONValue.from(s)) ?? [:]
         if case .object(var o) = data {
@@ -2174,6 +2267,20 @@ public final class ClientSession {
                 if next.forget { work.async { [executor] in executor.openedApp = nil } }
                 if t.state == "done", overlay?.model.state != .error { overlay?.model.set(state: .done) }
                 noteTask(t)
+                if t.state == "active" {
+                    if t.startedByUser { talk.discardFinished() }
+                    dictating = t.dictation == true && t.startedByUser
+                    draftApp = t.startedByUser ? (t.new_reminder == true ? .reminders : t.new_editor.flatMap(DraftApp.init(rawValue:))) : nil
+                    chromeTab = t.chrome_tab == true && t.startedByUser
+                    instantOpen = t.instant_open == true && t.startedByUser
+                }
+                if t.state == "done" || t.state == "stopped" {
+                    work.async { SecureFieldMask.restoreBrowserTrees() }
+                    dictating = false
+                    draftApp = nil
+                    chromeTab = false
+                    instantOpen = false
+                }
                 events.task(t)
             }
         case EventType.axQuery:
@@ -2213,6 +2320,7 @@ public final class ClientSession {
                         return
                     }
                 }
+                if e.code == "audio" { talk.discardFinished() }
                 if e.code == "insert" || e.code == "bad_event" { insertPending = false }  // that Insert will not come down
                 // A plain line that fits; the app puts the whole reason in the answer card.
                 overlay?.model.showError(CompanionNotice.error(code: e.code, message: e.message).short)
@@ -2250,7 +2358,16 @@ public final class ClientSession {
         return min(asked, cap)
     }
 
+    public var onUnclearFocus: ((String) -> Bool)?
+
     func confirm(_ r: ConfirmRequest) {
+        // A request with no known typing target cannot be safely kept live.
+        // Decline it now. A voice retry is a new request through the same gate.
+        if r.summary.hasPrefix("type "), r.summary.hasSuffix("(the focused element is unknown)"),
+           onUnclearFocus?(r.summary) == true {
+            send(EventType.confirmReply, ConfirmReply(confirmID: r.confirm_id, approved: false))
+            return
+        }
         if let o = overlay {
             o.model.requestConfirm(id: r.confirm_id, summary: r.summary,
                                    countdown: Self.confirmWait(requested: r.countdown_s, limit: confirmCountdown))
@@ -2460,6 +2577,28 @@ public final class ClientSession {
             return
         }
         let ticket = generation
+        // A click on the approval pill can make Freefall frontmost. Give
+        // focus back only if Freefall took it, never over a user's app switch.
+        if (dictating || creatingDraft), backend.mode == .drive || backend.mode == .background,
+           let original = voiceApp, !original.isTerminated,
+           Self.restoreVoiceFocus(front: Apps.frontmost?.processIdentifier, original: original.processIdentifier,
+                                  own: ProcessInfo.processInfo.processIdentifier),
+           NSApp.modalWindow == nil, original.activate(options: []) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                guard let self, self.generation == ticket, self.inFlight?.cmd_id == cmd.cmd_id else { return }
+                // The executor checks the PID, bundle and field again before posting.
+                self.runQueued(cmd, backend: backend, ticket: ticket)
+            }
+            return
+        }
+        runQueued(cmd, backend: backend, ticket: ticket)
+    }
+
+    static func restoreVoiceFocus(front: pid_t?, original: pid_t, own: pid_t) -> Bool {
+        front == own && original != own
+    }
+
+    private func runQueued(_ cmd: WireCommand, backend: Executor, ticket: UUID, paced: Bool = false, moved: Bool = false) {
         let mapping = cmd.frame_seq.flatMap { frames[$0] } ?? latest
         let parsed = CommandParser.parse(cmd.line, width: mapping?.shotW, height: mapping?.shotH)
         guard let p = parsed, let command = p.command else {
@@ -2478,6 +2617,17 @@ public final class ClientSession {
         if boxHoldsKeys(command, backend: backend) {
             releaseBox(cmd, ticket: ticket)
             return
+        }
+        if !paced, stepInterval > 0, command.isMutating, backend.held.isEmpty,
+           backend.mode == .drive || backend.mode == .background {
+            let delay = lastAction + stepInterval - clock.now()
+            if delay > 0 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                    guard let self, self.generation == ticket else { return }
+                    self.runQueued(cmd, backend: backend, ticket: ticket, paced: true)
+                }
+                return
+            }
         }
         if command.element != nil {
             runElement(cmd, command, backend: backend, ticket: ticket)
@@ -2549,12 +2699,32 @@ public final class ClientSession {
             finish(cmd, out)
             return
         }
+        // Only plain, approved full-screen Drive pointer commands move the
+        // system cursor. Never interpolate held input or cross a Private boundary.
+        if !moved, backend.mode == .drive, backend.targetApp == nil, backend.held.isEmpty,
+           overlay != nil, ["click", "double", "move", "drag"].contains(command.verb),
+           let pt = command.point, let m = mapping, !Theme.Motion.reduce {
+            let g = m.toGlobal(Double(pt.x), Double(pt.y))
+            let start = backend.pointerLocation()
+            let path = Self.pointerPath(from: CGPoint(x: start.x, y: start.y),
+                                        to: CGPoint(x: g.x, y: g.y), speed: Theme.Buddy.speed)
+            if !path.isEmpty {
+                glide(path[...], cmd: cmd, backend: backend, ticket: ticket)
+                return
+            }
+        }
         // The action runs now; the Drop flies to the target alongside it.
         if let pt = command.point, let m = mapping, let o = overlay, config.flyToTargets {
             let g = m.toGlobal(Double(pt.x), Double(pt.y))
             o.model.fly(to: CGPoint(x: g.x, y: g.y))
         }
         let recheck = focusCheck(cmd, command, backend: backend)
+        let tab = chromeTab
+        let expected = tabTarget
+        let folders = instantOpen ? voiceFolders : nil
+        let draft = draftApp
+        let literal = dictating
+        let front = voiceApp?.processIdentifier
         work.async { [weak self] in
             // Stopped while this waited on the queue: post nothing.
             guard let self, self.generation == ticket else { return }
@@ -2568,8 +2738,46 @@ public final class ClientSession {
                 }
                 return
             }
-            let out = backend.execute(command, mapping: mapping, confirmed: cmd.confirmed == true,
+            let out: ExecOutcome
+            if tab {
+                guard case .press(let keys) = command, keys == ["cmd", "t"],
+                      backend.mode == .background, backend.held.isEmpty,
+                      let expected, !expected.isTerminated, backend.targetPID(at: nil) == expected.processIdentifier else {
+                    DispatchQueue.main.async {
+                        guard self.generation == ticket else { return }
+                        self.finish(cmd, ExecOutcome(ok: false, error: "Chrome target changed. Select Chrome and retry.", via: "none"))
+                    }
+                    return
+                }
+                out = backend.execute(command, mapping: mapping, confirmed: cmd.confirmed == true,
                                       localMenu: cmd.local_menu == true, activate: cmd.activate == true)
+            } else if let draft {
+                out = backend.executeDraft(command, mapping: mapping, front: front, destination: draft)
+            } else if literal, case .type = command {
+                out = backend.executeDictation(command, mapping: mapping, front: front)
+            } else if let folders, case .open(let name) = command {
+                out = backend.voiceOpen(name, context: folders, mapping: mapping)
+            } else {
+                out = backend.execute(command, mapping: mapping, confirmed: cmd.confirmed == true,
+                                      localMenu: cmd.local_menu == true, activate: cmd.activate == true)
+            }
+            // NSWorkspace acknowledges a launch before Finder navigates.
+            // Poll on the worker, never repeat the open or advance on stale state.
+            if folders != nil, out.ok, let folder = out.openedFolder {
+                var found = false
+                for _ in 0..<25 {
+                    guard self.generation == ticket else { return }
+                    if VoiceFolders.opened(folder) { found = true; break }
+                    Thread.sleep(forTimeInterval: 0.08)
+                }
+                guard found else {
+                    DispatchQueue.main.async {
+                        guard self.generation == ticket else { return }
+                        self.finish(cmd, ExecOutcome(ok: false, error: "Finder did not confirm the folder. Is a dialog open?", via: "none"))
+                    }
+                    return
+                }
+            }
             DispatchQueue.main.async {
                 guard self.generation == ticket else { return }
                 // The one Background line that changes what the keyboard reaches.
@@ -2577,10 +2785,93 @@ public final class ClientSession {
                    ["app", "folder"].contains(out.observed["open"] ?? "") {
                     self.events.log("cmd \(cmd.cmd_id): background open brought it forward (activate)")
                 }
-                let current = self.inFlight?.cmd_id == cmd.cmd_id
-                self.finish(cmd, out)
-                self.reportAfterPointer(command, mode: backend.mode, out: out, current: current)
+                if draft != nil, case .open = command, out.ok {
+                    self.awaitDraftActivation(cmd, out, ticket: ticket, deadline: self.clock.now() + 6, mode: backend.mode)
+                } else {
+                    let current = self.inFlight?.cmd_id == cmd.cmd_id
+                    self.finish(cmd, out)
+                    self.reportAfterPointer(command, mode: backend.mode, out: out, current: current)
+                }
             }
+        }
+    }
+
+    // Wait only for activation, never post the open or Cmd+N twice.
+    private func awaitDraftActivation(_ cmd: WireCommand, _ out: ExecOutcome, ticket: UUID, deadline: Double, mode: InputMode) {
+        guard generation == ticket, inFlight?.cmd_id == cmd.cmd_id else { return }
+        guard clock.now() < deadline else {
+            let reason = draftApp == .reminders
+                ? "New Reminder is unavailable. Select a writable list in Reminders."
+                : "New item unavailable in \(draftApp?.rawValue ?? "the editor"). Check for a dialog. No new item was requested."
+            finish(cmd, ExecOutcome(ok: false, error: reason, via: "none"))
+            return
+        }
+        if let destination = draftApp, let app = Apps.frontmost,
+           app.bundleIdentifier?.lowercased() == destination.bundleID.lowercased() {
+            // At cold launch the process can be frontmost before the list
+            // or its New Reminder action exists. Poll only read-only AX state.
+            let pid = app.processIdentifier
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                let root = AXNode.application(pid: pid)
+                AXUIElementSetMessagingTimeout(root.element, 0.3)
+                let window = root.node(kAXFocusedWindowAttribute)
+                let blocked = window?.subrole == "AXDialog" || window?.role == "AXSheet" ||
+                    window?.attr(kAXModalAttribute) as? Bool == true
+                let ready = !blocked && (destination != .reminders || root.focused != nil) &&
+                    Executor.newDraftItem(root)?.enabled == true
+                DispatchQueue.main.async {
+                    guard let self, self.generation == ticket, self.inFlight?.cmd_id == cmd.cmd_id else { return }
+                    if ready, let current = Apps.frontmost, current.processIdentifier == pid {
+                        self.voiceApp = current
+                        let currentCmd = self.inFlight?.cmd_id == cmd.cmd_id
+                        self.finish(cmd, out)
+                        if let command = CommandParser.parse(cmd.line)?.command {
+                            self.reportAfterPointer(command, mode: mode, out: out, current: currentCmd)
+                        }
+                    } else {
+                        self.recheckDraft(cmd, out, ticket: ticket, deadline: deadline, mode: mode)
+                    }
+                }
+            }
+        } else {
+            recheckDraft(cmd, out, ticket: ticket, deadline: deadline, mode: mode)
+        }
+    }
+
+    private func recheckDraft(_ cmd: WireCommand, _ out: ExecOutcome, ticket: UUID, deadline: Double, mode: InputMode) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+            self?.awaitDraftActivation(cmd, out, ticket: ticket, deadline: deadline, mode: mode)
+        }
+    }
+
+    static func pointerPath(from: CGPoint, to: CGPoint, speed: Theme.Buddy.Speed) -> [CGPoint] {
+        let distance = hypot(to.x - from.x, to.y - from.y)
+        guard distance.isFinite, distance > 8, speed != .fast else { return [] }
+        let frames = Int(min(speed == .slow ? 27 : 7, max(2, distance / (speed == .slow ? 20 : 80))))
+        return (1..<frames).map { index in
+            let u = CGFloat(index) / CGFloat(frames)
+            let t = u * u * (3 - 2 * u)
+            return CGPoint(x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t)
+        }
+    }
+
+    private func glide(_ path: ArraySlice<CGPoint>, cmd: WireCommand, backend: Executor, ticket: UUID) {
+        guard generation == ticket, inFlight?.cmd_id == cmd.cmd_id else { return }
+        guard let next = path.first else {
+            // Reparse and recheck the target after hovering, before the click.
+            runQueued(cmd, backend: backend, ticket: ticket, paced: true, moved: true)
+            return
+        }
+        backend.injected.begin()
+        defer { backend.injected.end() }
+        do {
+            try backend.postAll([OSEvent(.mouseMove, x: next.x, y: next.y)], to: .system)
+        } catch {
+            finish(cmd, ExecOutcome(ok: false, error: "pointer_move_failed", via: "none"))
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0 / 60) { [weak self] in
+            self?.glide(path.dropFirst(), cmd: cmd, backend: backend, ticket: ticket)
         }
     }
 
@@ -2937,7 +3228,19 @@ public final class ClientSession {
         inFlight = nil
         waitingOn = nil
         busy = !queue.isEmpty
+        if out.ok, CommandParser.parse(cmd.line)?.command?.isMutating == true { lastAction = clock.now() }
         lastRanCmd = cmd.cmd_id
+        // The brain discounts early focus reports following a focus change.
+        // Trigger a fresh AX read after the settling interval, even if the
+        // field has not changed. Only a completed read can refresh the gate.
+        if creatingDraft, out.ok, cmd.line == "press cmd+n" {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.35) { [weak self] in
+                guard let self, self.lastRanCmd == cmd.cmd_id, self.creatingDraft else { return }
+                self.lastState = nil
+                self.lastFocus = nil
+                self.publishState()
+            }
+        }
         lastFinishedAt = clock.now()
         releasePillPark()  // the command it moved for ended
         retryMailFocusWhenQuiet()
@@ -2965,6 +3268,12 @@ public final class ClientSession {
         }
     }
 
+    /// A deliberate new typed or push-to-talk turn supersedes the old one.
+    /// Preserve the conversation, but invalidate queued input before sending it.
+    public func redirect() {
+        halt(nack: .userInput, redirecting: true)
+    }
+
     /// Esc twice and the pill's Stop: the same stop, the same "Stopped" on
     /// screen. The brain answers the nack with "Paused", or with nothing when
     /// a touch already paused the task, so the client says it.
@@ -2978,7 +3287,7 @@ public final class ClientSession {
     static let stoppedLabel = "Stopped"
 
     /// Cancel pending work, release held input, tell the brain.
-    func halt(nack scope: NackScope?) {
+    func halt(nack scope: NackScope?, redirecting: Bool = false) {
         let interruptPlan = scope == .userInput && config.interruptsOnInput && planning && !takeoverPending
         planning = false
         overlay?.model.cancelPreview()  // nothing previewed runs after a stop
@@ -2986,6 +3295,8 @@ public final class ClientSession {
         queue.removeAll()
         insertPending = false
         if scope == .escape {
+            talk.begin(keeping: false)
+            onSessionStop?()
             voice?.flush()
             escapePressed()
             cancelOnDeviceSpeech()
@@ -2998,12 +3309,13 @@ public final class ClientSession {
         releasePillPark()
         generation = UUID()
         let released = work.sync {
+            SecureFieldMask.restoreBrowserTrees()
             simulation.releaseAll()
             return executor.releaseAll()
         }
         guard let scope else { return }
-        if interruptPlan || !ids.isEmpty || scope == .escape || !released.isEmpty {
-            if scope == .userInput { takeoverPending = true }
+        if redirecting || interruptPlan || !ids.isEmpty || scope == .escape || !released.isEmpty {
+            if scope == .userInput && !redirecting { takeoverPending = true; onVoiceCancel?() }
             send(EventType.inputNack, InputNack(scope: scope, cmdIDs: ids, released: released))
             events.log("nack \(public: scope.rawValue) cmds=\(ids: ids) released=\(released)")
         }
