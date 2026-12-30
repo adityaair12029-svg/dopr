@@ -18,6 +18,8 @@ make build-clients      # release binaries
 
 The Windows client's real backends, its fixture app, end-to-end test and MSI
 packaging: `windows/README.md`.
+The native C# / WPF Windows companion (tray, popover, voice and modes) lives in
+`windows-app/`: `windows-app/README.md`.
 
 Every test runs on any OS: the OS seams (`core/src/backend.rs`: capture,
 accessibility, input, process identity) have fakes (`core/src/fakes.rs`) that
