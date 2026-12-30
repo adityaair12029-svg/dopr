@@ -45,12 +45,13 @@ _INSTALLER_TOOLS = (
     "mktemp",
     "mkdir",
     "chmod",
+    "cp",
     "mv",
     "rm",
     "uname",
     "cat",
 )
-_MAC_TOOLS = ("sw_vers", "hdiutil", "ditto", "xattr", "pgrep", "open")
+_MAC_TOOLS = ("sw_vers", "sysctl", "hdiutil", "ditto", "xattr", "pgrep", "open")
 
 
 def installer_tools(tmp_path: Path, fake_gh: str | None = None) -> str:
