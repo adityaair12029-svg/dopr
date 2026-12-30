@@ -2472,16 +2472,34 @@ def editor_text_area(el: dict, app: str | None) -> bool:
     return True
 
 
+# Return in a one-line field of these apps names a folder or a file (rename,
+# New Folder, Save As). Finder's Connect to Server is the exception.
+FILE_APPS = frozenset({"com.apple.finder", "com.apple.textedit"})
+SERVER_LIKE = re.compile(r"(?i)\b(server|serveur|servidor)\b")
+
+
+def names_a_file(el: dict, app: str | None) -> bool:
+    """A one-line field where Return names a folder or a file (`app` is its
+    bundle id). Never a password field, one with no name at all, or one that,
+    or whose surroundings, read like a chat, a server address or something
+    risky."""
+    if (app or "").lower() not in FILE_APPS or str(el.get("role") or "") not in SINGLE_LINE_ROLES or secure_field(el):
+        return False
+    around = element_surroundings(el)
+    return bool(around) and not any(CHAT_LIKE.search(n) or SERVER_LIKE.search(n) or risky(n) for n in around)
+
+
 def return_may_send(el: object, app: str | None = None, need_chrome: bool = False) -> bool:
     """A text input whose Return can send or submit: every text input but a
     single-line search or address field (`need_chrome`: see
     search_or_address_field) and, with `app` (the bundle id of the app it is
-    in), a text area or document in an editor app."""
+    in), a field that names a file or a text area or document in an editor
+    app."""
     if not isinstance(el, dict):
         return False
     if str(el.get("role") or "") not in TEXT_INPUT_ROLES or search_or_address_field(el, need_chrome):
         return False
-    return not editor_text_area(el, app)
+    return not (names_a_file(el, app) or editor_text_area(el, app))
 
 
 def is_focus_key(cmd: Command) -> bool:
