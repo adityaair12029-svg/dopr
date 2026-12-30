@@ -19,7 +19,7 @@ from ..app_notes import AppNotes
 from ..audio import local_speech
 from ..audio.local_speech import LocalSpeechError, is_local, voice_stays_local
 from ..audio.utterance import clean_transcript, heard_speech, is_stop
-from ..brain.prompt import BACKGROUND_HINT
+from ..brain.prompt import BACKGROUND_HINT, LINUX_BACKGROUND_HINT
 from ..commands import PIXELS
 from ..config import read_back_flags, split_spec
 from ..platforms import PLATFORMS, resolve_platform  # `platform` in session.create (platforms.py)
@@ -1556,8 +1556,14 @@ class Session:
                 read_back_stop_on_change=planned and read_back[1],
             ),
         )
-        if planning and not self.local and self.mode == "background" and resolve_platform(self.platform) == "macos":
-            b.hints.append(BACKGROUND_HINT)
+        if planning and not self.local and self.mode == "background":
+            # Each platform's background client accepts different lines:
+            # macOS takes clicks and keys inside the app, Linux elements only.
+            platform = resolve_platform(self.platform)
+            if platform == "macos":
+                b.hints.append(BACKGROUND_HINT)
+            elif platform == "linux":
+                b.hints.append(LINUX_BACKGROUND_HINT)
         if planning and self.draw_notes:
             b.hints.extend(self.draw_notes)
             self.draw_notes = []
