@@ -193,10 +193,19 @@ def fetch(url: str, transport: httpx.BaseTransport | None = None) -> Any:
         host = httpx.URL(url).host
         if resp.status_code >= 400:
             raise CatalogError(f"HTTP {resp.status_code} from {host}")
+        too_large = f"catalog from {host} is larger than {MAX_BYTES // 2**20} MB"
+        try:
+            length = int(resp.headers.get("content-length", "0"))
+        except ValueError:
+            length = 0
+        # Reject a declared oversized body before reading it. Still enforce the
+        # decoded byte limit below for missing, invalid, or inaccurate lengths.
+        if length > MAX_BYTES:
+            raise CatalogError(too_large)
         body = bytearray()
         for chunk in resp.iter_bytes():
             if len(body) + len(chunk) > MAX_BYTES:
-                raise CatalogError(f"catalog from {host} is larger than {MAX_BYTES // 2**20} MB")
+                raise CatalogError(too_large)
             body.extend(chunk)
         try:
             return json.loads(body)

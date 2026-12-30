@@ -38,3 +38,15 @@ def test_catalog_accepts_a_split_response_exactly_at_the_limit(monkeypatch):
 
     assert catalog.fetch("https://example.com/models", transport) == {"data": []}
     assert stream.closed
+
+
+def test_catalog_rejects_oversized_declared_length_before_reading(monkeypatch):
+    monkeypatch.setattr(catalog, "MAX_BYTES", 5)
+    stream = CountedStream([b"1234", b"56", b"789"])
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, headers={"content-length": "9"}, stream=stream))
+
+    with pytest.raises(catalog.CatalogError, match="larger than"):
+        catalog.fetch("https://example.com/models", transport)
+
+    assert stream.chunks_read == 0
+    assert stream.closed
