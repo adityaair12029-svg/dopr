@@ -394,7 +394,7 @@ def _is_loopback(url: str) -> bool:
         return False
 
 
-OLLAMA_MODEL_NOT_LISTED = " (configured model not listed)"
+MODEL_NOT_LISTED = " (configured model not listed)"
 
 
 def _ollama_model_name(model: str) -> str:
@@ -410,7 +410,7 @@ def _ollama_model_name(model: str) -> str:
     return "/".join(parts)
 
 
-def _local_server_status(r, url: str, *, ollama_model: str = "") -> str:
+def _local_server_status(r, url: str, *, vendor: str = "", model: str = "") -> str:
     if r.status_code != 200:
         return f"HTTP {r.status_code} ({url})"
     try:
@@ -424,12 +424,16 @@ def _local_server_status(r, url: str, *, ollama_model: str = "") -> str:
         return f"reachable at {url} (0 models)"
     if not isinstance(data, list):
         return f"unexpected response ({url})"
-    count = sum(1 for row in data if isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"].strip())
-    status = f"reachable at {url} ({count} models)"
-    if ollama_model and data and all(isinstance(item, dict) and isinstance(item.get("id"), str) for item in data):
-        if _ollama_model_name(ollama_model) not in {_ollama_model_name(item["id"]) for item in data}:
-            status += OLLAMA_MODEL_NOT_LISTED
-    return status
+    ids = [row["id"] for row in data if isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"].strip()]
+    status = f"reachable at {url} ({len(ids)} models)"
+    if not model or not ids:
+        return status
+    if vendor == "ollama":
+        if not all(isinstance(item, dict) and isinstance(item.get("id"), str) for item in data):
+            return status
+        model = _ollama_model_name(model)
+        ids = [_ollama_model_name(name) for name in ids]
+    return status if model in ids else status + MODEL_NOT_LISTED
 
 
 async def _local_servers(cfg: Config, transport=None) -> list[tuple[str, str]]:
@@ -439,7 +443,8 @@ async def _local_servers(cfg: Config, transport=None) -> list[tuple[str, str]]:
     selected_vendor, selected_model = split_spec(cfg.provider)
     # Ollama may serve cloud models that do not appear in the local list.
     tag = selected_model.rsplit("/", 1)[-1].partition(":")[2].lower()
-    local_ollama_model = selected_model if tag != "cloud" and not tag.endswith("-cloud") else ""
+    if selected_vendor == "ollama" and (tag == "cloud" or tag.endswith("-cloud")):
+        selected_model = ""
     # Loopback servers skip HTTP(S)_PROXY: a proxy cannot reach this Mac's localhost.
     # A closed local port still fails in 0.5 s, but a running server gets 5 s
     # to send its model list: Ollama with ~200 models takes over 2 s (public
@@ -457,14 +462,14 @@ async def _local_servers(cfg: Config, transport=None) -> list[tuple[str, str]]:
                 continue
             loopback = _is_loopback(url)
             c = local_c if loopback else remote_c
-            model = local_ollama_model if loopback and vendor == selected_vendor == "ollama" else ""
+            model = selected_model if loopback and vendor == selected_vendor else ""
             # A gateway that asks for a key (public #1283): the vendor's own key,
             # to that vendor's configured address only.
             key = cfg.api_key(vendor)
             headers = {"authorization": f"Bearer {key}"} if key else None
             try:
                 r = await c.get(f"{url}/models", headers=headers)
-                out.append((vendor, _local_server_status(r, url, ollama_model=model)))
+                out.append((vendor, _local_server_status(r, url, vendor=vendor, model=model)))
             except Exception:
                 out.append((vendor, f"not running ({url})"))
     return out
@@ -1030,6 +1035,8 @@ def cmd_doctor(args) -> int:
         how = "Freefall.app starts one by itself; by hand: freefall serve"
     print_report("Brain on 127.0.0.1:8765: " + ("running" if brain_up else f"not running ({how})"), rest="  ")
     failed_pings = []
+    selected = split_spec(cfg.provider)
+    selected_answered = False
     if args.ping:
         print("\nPing (tiny text requests, provider charges may apply):")
         specs = args.ping_spec or _ping_specs(cfg)
@@ -1038,6 +1045,8 @@ def cmd_doctor(args) -> int:
             print(f"  {spec:<40} {message}")
             if not ok:
                 failed_pings.append(spec)
+            elif split_spec(spec) == selected:
+                selected_answered = True
     point_line, point_fix = pointer_check(cfg)
     print_report(f"Pointer lane: {point_line}", rest="  ")
     voice_line, voice_fix = voice_check(cfg)
@@ -1058,11 +1067,22 @@ def cmd_doctor(args) -> int:
             print(f"\nNote (only for freefall run in this terminal, Freefall.app does not need it): {fix}")
     if failed_pings:
         fixes.append(f"Check the ping results above for {', '.join(failed_pings)}. Verify the model name and access.")
-    if dict(local).get("ollama", "").endswith(OLLAMA_MODEL_NOT_LISTED):
-        fixes.append(
-            f"Ollama did not list the configured model {cfg.provider}. "
-            "Run ollama list to check the name and tag. Select a listed model or pull the one you want."
-        )
+    vendor, _ = selected
+    if dict(local).get(vendor, "").endswith(MODEL_NOT_LISTED):
+        message = f"{LOCAL_SERVERS[vendor][0]} did not list the configured model {cfg.provider}."
+        if vendor == "ollama":
+            fixes.append(
+                f"{message} Run ollama list to check the name and tag. Select a listed model or pull the one you want."
+            )
+        elif selected_answered:
+            print_report(f"Note: {message} It answered the text ping and may be an alias.")
+        elif cfg.provider in failed_pings:
+            fixes.append(f"{message} Its text ping failed. Check the exact ID or select a listed model.")
+        else:
+            fixes.append(
+                f"{message} Check the exact ID. To test a possible alias, run "
+                "freefall doctor --ping --ping-spec with the configured provider and model ID."
+            )
     if point_fix:
         fixes.append(point_fix)
     if voice_fix:

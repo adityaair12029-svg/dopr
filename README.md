@@ -232,6 +232,8 @@ freefall doctor
 
 For a local Ollama model, `doctor` also tells you when the server lists other models but omits your configured model. Use `ollama list` to check the model name and tag.
 
+For local LM Studio and vLLM servers, `doctor` checks the exact configured ID against the list. Some servers accept aliases they omit from the list. To try an alias explicitly, run `freefall doctor --ping --ping-spec lmstudio:YOUR_MODEL_ID` or use `vllm:YOUR_MODEL_ID`. This checks text replies only.
+
 Dry run on your real screen. It prints the commands and the OS events they would cause, and injects nothing:
 
 ```bash

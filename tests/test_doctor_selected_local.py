@@ -31,7 +31,7 @@ def _clear_keys(monkeypatch):
         monkeypatch.delenv(name, raising=False)
 
 
-def _doctor(monkeypatch, capsys, tmp_path, provider: str, handler) -> str:
+def _doctor(monkeypatch, capsys, tmp_path, provider: str, handler, *args) -> str:
     """Run `freefall doctor` end to end with the OS checks stubbed and the local servers mocked."""
     _clear_keys(monkeypatch)
     # Voice is set up (its default needs this key), so only the planner is checked.
@@ -47,7 +47,7 @@ def _doctor(monkeypatch, capsys, tmp_path, provider: str, handler) -> str:
     monkeypatch.setattr(cli, "pointer_check", lambda cfg: ("ok", None))
     monkeypatch.setattr(cli, "chatgpt_plan_check", lambda cfg: ("not used", None))
     monkeypatch.setattr(cli, "agent_accounts_check", lambda: [])  # no real CLI runs
-    assert main(["doctor", "--config", str(toml)]) == 0
+    assert main(["doctor", "--config", str(toml), *args]) == 0
     return capsys.readouterr().out
 
 
@@ -118,6 +118,71 @@ def test_doctor_checks_the_configured_ollama_model(monkeypatch, capsys, tmp_path
         assert "ollama list" in out
     else:
         assert "All good" in out
+
+
+@pytest.mark.parametrize("vendor", ["lmstudio", "vllm"])
+@pytest.mark.parametrize(
+    ("model", "listed", "missing"),
+    [
+        ("vision:4b", "vision:8b", True),
+        ("vision:4b", "vision:4b", False),
+        ("Team/Model", "team/model", True),
+        ("vision", "vision:latest", True),
+    ],
+)
+def test_doctor_checks_exact_local_model_ids(monkeypatch, capsys, tmp_path, vendor, model, listed, missing):
+    calls = []
+
+    def respond(request):
+        calls.append(request.method)
+        name = listed if request.url.port == PORTS[vendor] else model
+        return httpx.Response(200, json={"data": [None, {"id": " "}, {"id": name}]})
+
+    spec = f"{vendor}:{model}"
+    out = _doctor(monkeypatch, capsys, tmp_path, spec, respond)
+    assert calls == ["GET"] * 3
+    assert ("All good" in out) == (not missing)
+    if missing:
+        assert f"did not list the configured model {spec}" in " ".join(out.split())
+        assert "--ping-spec" in out
+
+
+@pytest.mark.parametrize("vendor", ["lmstudio", "vllm"])
+@pytest.mark.parametrize("pinged, ok", [("alias", True), ("other", True), ("alias", False)])
+def test_only_a_successful_ping_of_the_selected_alias_clears_the_warning(
+    monkeypatch, capsys, tmp_path, vendor, pinged, ok
+):
+    async def ping(spec, cfg):
+        assert spec == f"{vendor}:{pinged}"
+        return ok, "ok" if ok else "HTTP 404"
+
+    monkeypatch.setattr(cli, "_ping", ping)
+    response = httpx.Response(200, json=MODELS)
+    out = _doctor(
+        monkeypatch,
+        capsys,
+        tmp_path,
+        f"{vendor}:alias",
+        _only(vendor, response),
+        "--ping",
+        "--ping-spec",
+        f"{vendor}:{pinged}",
+    )
+    confirmed = ok and pinged == "alias"
+    assert ("All good" in out) == confirmed
+    assert ("answered the text ping" in " ".join(out.split())) == confirmed
+    if not ok:
+        assert "HTTP 404" in out
+        assert "Its text ping failed" in " ".join(out.split())
+        assert "--ping-spec" not in out
+
+
+@pytest.mark.parametrize("vendor", ["lmstudio", "vllm"])
+def test_doctor_skips_id_advice_for_remote_gateways(monkeypatch, capsys, tmp_path, vendor):
+    monkeypatch.setenv(f"FREEFALL_{vendor.upper()}_BASE_URL", "https://gateway.example.org/v1")
+    out = _doctor(monkeypatch, capsys, tmp_path, f"{vendor}:alias", lambda _: httpx.Response(200, json=MODELS))
+    assert "All good" in out
+    assert "not listed" not in out
 
 
 def test_doctor_fix_names_the_server_and_another_local_one(monkeypatch):
