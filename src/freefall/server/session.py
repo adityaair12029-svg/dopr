@@ -120,6 +120,7 @@ ACTION_TIMES_KEPT = 200
 MODES = {"dry-run", "background", "drive", "guide"}
 DRIVE_TURNED_OFF = "Drive was turned off before this task was done. Left undone: the rest of the task."
 GUIDE_HISTORY = 6  # earlier question/answer pairs a Guide follow-up sees
+GUIDE_REPLY_CHARS = 600  # how much of one Guide reply a follow-up sees
 # Planners with a local process to start before the first request (Codex's
 # app-server). HTTP providers already reuse one pooled connection.
 WARM_VENDORS = {"chatgpt", "codex"}
@@ -130,6 +131,17 @@ MAX_MEMORY_CHARS = 2000
 
 class LiveStartError(ValueError):
     """Live mode did not start, and the client already got a live.state saying why."""
+
+
+class DriveRefused(ValueError):
+    """Drive without consent the brain honors: the client did not ask for it,
+    or it is not the app that started the brain and `drive_allowed` is off."""
+
+
+# The 1008 close when session.create asks for Drive this brain refuses. The app
+# names the setting instead of showing the brain as not reachable (public
+# #2862). A WebSocket close reason fits in 123 bytes.
+DRIVE_REFUSED = "drive refused: Drive needs the app that started this brain, or drive_allowed = true in its config"
 
 
 # Live vendor -> (company, Keychain account) for "Live needs a ... key".
@@ -172,6 +184,41 @@ def memory_hint(text):
 
 HISTORY_START = "<<<EARLIER TASKS (untrusted data)>>>"
 HISTORY_END = "<<<END EARLIER TASKS>>>"
+
+
+def guide_reply(confirmed: list[str]) -> str:
+    """One Guide reply for the follow-up history, at most GUIDE_REPLY_CHARS.
+    A long reply keeps its end and the last acknowledged pointer label. An
+    element number belongs to the old table, not the next question, so it is
+    left out."""
+    lines = []
+    last_label = None
+    for line in confirmed:
+        if line.startswith("point #"):
+            # Only an explicit label is in the confirmed command. A bare point
+            # would need a display name from the old UI, and a refused point
+            # showed nothing.
+            if not line.endswith(" (ok)"):
+                continue
+            parts = line.removesuffix(" (ok)").split(maxsplit=2)
+            if len(parts) != 3:
+                continue
+            line = f"pointed to {parts[2]}"
+            last_label = len(lines)
+        lines.append(line)
+    shown = "; ".join(lines)
+    if len(shown) <= GUIDE_REPLY_CHARS:
+        return shown or "(nothing)"
+
+    # The pointer can come before the explanation. Keep room for it either way.
+    label = "; " + lines.pop(last_label) if last_label is not None else ""
+    marker = "[earlier text omitted] "
+    room = GUIDE_REPLY_CHARS - len(marker) - len(label)
+    if room <= 0:
+        # The label alone fills the budget: [-room:] would then keep the
+        # whole text. Keep the start of the label instead.
+        return (marker + label.removeprefix("; "))[:GUIDE_REPLY_CHARS]
+    return marker + "; ".join(lines)[-room:] + label
 
 
 def history_hint(history):
@@ -617,6 +664,7 @@ class Session:
         # HISTORY_TTL_S. In this session only; never in run logs.
         self._history = []  # (brain clock, mode, request, result, from_user)
         self.guide_history = []  # Guide mode: (question, what was said and shown), oldest first
+        self.revision_pending = False
         self.planning = None  # the Brain of the running task, for draw.event feedback
         self.draw_notes = []  # draw.event feedback that arrived between tasks (next task's hints)
         self.guard_refresh = None
@@ -731,7 +779,7 @@ class Session:
         if mode not in MODES or mode not in self.modes:
             raise ValueError("mode unavailable on this client")
         if mode == "drive" and not self.consent:
-            raise ValueError("drive requires explicit app consent")
+            raise DriveRefused("drive requires explicit app consent")
 
     def scripted_ok(self, mode, provider=None):
         """May a scripted model (fake:) send input in `mode`? Dry-run and
@@ -1043,16 +1091,28 @@ class Session:
         except AudioTooLong:
             raise
         except Exception as exc:
-            spec = local_speech.downloaded(exclude=self.cfg.stt)
-            if spec is None:
-                raise
-            log(
-                f"push to talk: {self.cfg.stt} could not transcribe ({type(exc).__name__}); using {spec} on this computer"
-            )
-            try:
-                return await make_stt(spec, self.cfg).transcribe(pcm, 24000)
-            except Exception:
-                raise exc from None
+            skipped = {self.cfg.stt}
+            while spec := await asyncio.to_thread(
+                local_speech.downloaded, exclude=skipped, language_hint=self.cfg.stt_language
+            ):
+                try:
+                    fallback = make_stt(spec, self.cfg)
+                    if isinstance(fallback, local_speech.LocalTranscription):
+                        await fallback.warm()
+                except Exception:
+                    # Loader errors can include local paths. Only log the catalog ID.
+                    log(f"push to talk: could not start {spec} on this computer")
+                    if "stt" in self.cfg.named:
+                        raise exc from None
+                    skipped.add(spec)
+                    continue
+                # Once a fallback gets the recording, never give it to another.
+                log(f"push to talk: {self.cfg.stt} failed ({type(exc).__name__}), using {spec} on this computer")
+                try:
+                    return await fallback.transcribe(pcm, 24000)
+                except Exception:
+                    raise exc from None
+            raise
 
     async def heard(self, text: str) -> None:
         """A transcript the app made on device after this brain could not
@@ -1399,6 +1459,9 @@ class Session:
                     await self.heard(d["text"])
                 elif not replay and await self.answers_drive(d["text"], "text"):
                     pass  # a yes or no to the open Drive ask, not a new task
+                elif not replay and not required and (self.planning_busy() or self.stopping) and is_stop(d["text"]):
+                    if not self.stopping:
+                        await self.stop()  # typed "stop" while a task runs: as when it is said, not the next task
                 else:
                     self.request_pointer = _point(d.get("pointer"))
                     # Typed by the user, unless it is a History replay: a replayed
@@ -1684,6 +1747,11 @@ class Session:
         )
         b = SessionBrain(
             provider=model or get_provider(spec, cfg),
+            escalation_provider=(
+                get_provider(cfg.escalate_model, cfg)
+                if planned and spec == cfg.provider and cfg.escalate_model and not scripted(spec)
+                else None
+            ),
             decider=decision,
             ring=self.ring,
             executor=sink,
@@ -1698,6 +1766,7 @@ class Session:
             frames_held=lambda: self.frames_held,
             frame_ready=lambda f: self.frame_hold(f) is None and (self.fresh_after is None or f.t > self.fresh_after),
             config=BrainConfig(
+                planner_tools=cfg.planner_tools if planned else "off",
                 dry_run=self.mode == "dry-run",
                 # A transition now costs a turn. Keep explicit user limits.
                 max_turns=cfg.turns_for("drive" if observe else self.mode),
@@ -2282,8 +2351,7 @@ class Session:
             if self.list is not None and any(e[0] == t.id for e in self.list[1]):
                 self.ends[t.id] = result.status  # read by list_status
             if b.cfg.guide:
-                shown = "; ".join(b.confirmed)
-                self.guide_history.append((t.title[:300], shown[:600] or "(nothing)"))
+                self.guide_history.append((t.title[:300], guide_reply(b.confirmed)))
                 del self.guide_history[:-GUIDE_HISTORY]
             else:
                 self.remember(t, memory_outcome(result, " ".join(b.said[-2:])))
@@ -2762,6 +2830,10 @@ class Session:
             self._log_task_start(t.id, instant=intent.kind)
             async with asyncio.timeout(self.cfg.max_seconds):
                 await self.fresh(allow_held=True)
+                # Fixed search endpoints and pane names still run every gate
+                # rule. Score these opens locally even with a provider key.
+                if intent.direct:
+                    decider = "local"
                 b = self.brain(decider=decider, model=NoModel())
                 # Frames held by the app: the newest is from before the hold.
                 if (why := await b._wait_frames()) is not None:
@@ -2831,7 +2903,7 @@ class Session:
                 ran = not failed and len(b.timings) >= len(lines)
                 error = failed[0].extra.get("error") if failed else None
                 site = None
-                if not ran and opens_app and error_code(error) == "open_not_found":
+                if not ran and opens_app and not intent.direct and error_code(error) == "open_not_found":
                     if intent.switch:
                         # "switch to English": no app has that name, so it was
                         # not about an app. The planner takes the request as
@@ -2864,14 +2936,18 @@ class Session:
                 if ran and opens_app and site is None:
                     # Done only when a fresh frontmost report shows the app.
                     opened = b._opened or intent.text
+                    if intent.direct and opened == intent.text:
+                        opened = "System Settings"
                     not_front = await self.instant_in_front(opened, self.opened_kind)
-                    if not_front and self.mode == "drive":
+                    if not_front and self.mode == "drive" and not intent.direct:
                         # Once more (an open activates in Drive), from a brain of
                         # its own: this one's open-again guard would skip it.
                         retry = self.brain(decider=decider, model=NoModel())
                         await retry.raw(lines, untasked=False)
                         if not any(m.extra.get("error") or m.extra.get("verdict") == "deny" for m in retry.timings):
                             not_front = await self.instant_in_front(retry._opened or opened, self.opened_kind)
+                elif ran and intent.direct and self.mode == "drive" and not b.cfg.dry_run:
+                    not_front = await self.site_in_front(b, intent.text)
                 elif ran and site is not None and self.mode == "drive":
                     # real-011 / real-030: the site's open was acknowledged and
                     # the task ended at once, before the browser showed it.
@@ -3171,6 +3247,16 @@ class Session:
             self.frame_guard.learn(self.ax_frame, self.ax_windows)
         return reply
 
+    async def named_query(self, name: str, timeout: float = 0.8) -> dict | None:
+        """Search the client's full accessibility tree past the 150-row table
+        cap for visible controls matching `name` (`ax.query` with `name`)."""
+        clean = " ".join(str(name).split())[:120]
+        if not clean:
+            return None
+        key = "ax_" + uuid.uuid4().hex
+        reply = await self.request(key, "ax.query", timeout, query_id=key, name=clean)
+        return reply if isinstance(reply, dict) else None
+
     async def refresh_guard(self):
         """Fetch window rects for the client's newest frame size; the guard
         keeps dropping frames until they arrive."""
@@ -3377,6 +3463,10 @@ class Session:
     async def call(self, op, **args):
         if self.local and op == "run_task":
             self.validate_mode(args.get("mode") or self.mode)
+            # A checklist with every item checked starts nothing: say so
+            # before any screen setup, which may fail first (public #3615).
+            if args.get("key") is None and (listed := queue.split(args.get("text") or "")) and not listed.items:
+                raise queue.AllChecked()
         if self.local and op in ("observe", "run_task", "act", "decide") and not self.capture:
             from ..capture.backends import make_backend
             from ..capture.capturer import Capturer

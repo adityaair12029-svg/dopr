@@ -161,7 +161,12 @@ public final class ClientSession {
     var requestListenAccess: () -> Bool = { UserInputTap.ensureListenAccess() }
     var history: FrameHistory
     var frames: [UInt32: Mapping] = [:]
-    var latest: Mapping?
+    var latest: Mapping? {
+        didSet { latestMappingLock.withLock { _latestMapping = latest } }
+    }
+    private let latestMappingLock = NSLock()
+    private var _latestMapping: Mapping?
+    func currentLatestMapping() -> Mapping? { latestMappingLock.withLock { _latestMapping } }
     /// Runs dry-run commands. Internal so tests can read what it recorded.
     let simulation = Executor(mode: .dryRun)
     /// Changes on every stop. A command checks it on the executor queue right
@@ -255,6 +260,13 @@ public final class ClientSession {
     }
     /// NSWorkspace.didActivateApplicationNotification: report state at once (ClientSession+Activation).
     var activationObserver: NSObjectProtocol?
+    /// Event-driven macOS AXObserver watcher for the active/target app.
+    let axWatcher = AXUIWatcher()
+    var axRefreshWork: DispatchWorkItem?
+    /// Bounded wait (seconds) when a focus read returns `nil` mid-transition
+    /// right after an action or activation. 0 disables the retry.
+    var focusNilRetryBudget: TimeInterval = AXFocusResolution.defaultNilRetryBudget
+    var focusNilRetryStep: TimeInterval = AXFocusResolution.defaultRetryStep
     /// The report a Drive click or element press waits to send
     /// (`reportAfterPointer`); an activation in its quiet window drops it.
     var pointerReportTicket: UUID?
@@ -370,6 +382,7 @@ public final class ClientSession {
         speakLive = Freefall.voiceOutput && config.speakLive
         self.overlay = overlay
         executor = Executor(mode: config.mode, targetApp: config.targetApp, clock: clock)
+        executor.axWatcher = axWatcher
         executor.restrictClicksToTarget = config.captureMode.restrictsClicks(targetApp: config.targetApp)
         simulation.targetApp = config.targetApp  // element commands check the target even in dry-run
         connection = BrainConnection(url: config.brainURL)
@@ -509,6 +522,12 @@ public final class ClientSession {
             events.log("input tap off for this session")
         }
         connection.connect()
+        let wholeScreen = config.captureEnabled && config.captureMode == .screen && !config.isPrivate
+        if Thread.isMainThread {
+            overlay?.model.sharingWholeScreen = wholeScreen
+        } else {
+            DispatchQueue.main.async { [weak self] in self?.overlay?.model.sharingWholeScreen = wholeScreen }
+        }
         overlay?.model.onStop = { [weak self] in self?.userStop() }
         overlay?.model.onLog = { [weak self] line in self?.events.log(line) }
         overlay?.model.onConfirm = { [weak self] id, ok in
@@ -539,6 +558,11 @@ public final class ClientSession {
         capturing = true  // no more retries
         cancelCaptureRestart()
         capturer?.stop()
+        if Thread.isMainThread {
+            overlay?.model.sharingWholeScreen = false
+        } else {
+            DispatchQueue.main.async { [weak self] in self?.overlay?.model.sharingWholeScreen = false }
+        }
         // Electron apps and browsers asked for their accessibility tree go
         // back as they were: here, not on a capture restart inside the session.
         if capturer != nil { SecureFieldMask.restoreManualAccessibility() }
@@ -1151,16 +1175,18 @@ public final class ClientSession {
     func answerHit(_ q: AXQuery, point: [Int]) {
         let mapping = q.frame_seq.flatMap { frames[$0] } ?? latest
         let size = mapping.map { [$0.shotW, $0.shotH] }
-        guard screenTables, point.count == 2, let m = mapping, let app = screenTableApp() else {
+        guard screenTables, point.count == 2, let m = mapping else {
             send(EventType.axResult, AXResult(queryID: q.query_id, app: nil, elements: [], frame: size))
             return
         }
         let g = m.toGlobal(Double(point[0]), Double(point[1]))
         let p = CGPoint(x: g.x, y: g.y)
+        let screenAppLookup = screenTableApp
         let hides = sourceHidden, windows = hitWindows, read = readHit
         hitWork.async { [weak self] in
             var hit: AXElementInfo?
-            if !hides(app), ScreenTableFilter.frontPID(at: p, windows: windows()) == app.processIdentifier {
+            if let app = screenAppLookup(), !hides(app),
+               ScreenTableFilter.frontPID(at: p, windows: windows()) == app.processIdentifier {
                 hit = read(app, p, m)
             }
             DispatchQueue.main.async {
@@ -1201,6 +1227,14 @@ public final class ClientSession {
     /// names it), and the container it was read in.
     var lastFocusAnswer: (t: Double, role: String, title: String, container: AXContainer?)?
 
+    /// Only a standard, nonmodal Finder window with no default button can
+    /// distinguish toolbar controls from a dialog's Return target.
+    static func standardNoDefault(_ read: (values: [CFTypeRef?], failed: [Bool])) -> Bool {
+        !read.failed.contains(true) && read.values.count == 4 &&
+            read.values[0] as? String == "AXWindow" && read.values[1] as? String == "AXStandardWindow" &&
+            read.values[2] as? Bool == false && read.values[3] == nil
+    }
+
     func answerFocus(_ q: AXQuery) {
         let size = latest.map { [$0.shotW, $0.shotH] }
         let none = AXResult(queryID: q.query_id, app: nil, elements: [], frame: size)
@@ -1215,10 +1249,23 @@ public final class ClientSession {
         let readFocus = readFocusNow, readContainer = readFocusContainer
         let wait = max(0, finished + focusReadSettle - clock.now()), gap = focusReadGap
         focusWork.asyncAfter(deadline: .now() + wait) { [weak self] in
-            let first = readFocus(app)
+            var first = readFocus(app)
             Thread.sleep(forTimeInterval: gap)
-            let second = readFocus(app)
+            var second = readFocus(app)
+            // Focus arrived mid-transition between the first and second read:
+            // take one more read to verify two consecutive agreeing non-nil
+            // reads before giving up. Two non-nil reads that disagree still
+            // fail closed immediately.
+            if first == nil, let arrived = second {
+                Thread.sleep(forTimeInterval: gap)
+                first = arrived
+                second = readFocus(app)
+            }
             let container = readContainer(app)
+            let standard = bundle == "com.apple.finder" && second?.chrome == true && container.map {
+                Self.standardNoDefault(AXNode($0.element).reads([kAXRoleAttribute, kAXSubroleAttribute,
+                                                                kAXModalAttribute, kAXDefaultButtonAttribute]))
+            } == true
             DispatchQueue.main.async {
                 guard let self else { return }
                 let keysNow = self.keysBundleNow()
@@ -1232,7 +1279,8 @@ public final class ClientSession {
                 self.lastFocusAnswer = (readAt, b.role, b.title, container)
                 let secure = b.role == "AXSecureTextField"
                 let read = AXFocusRead(role: b.role, title: b.title, context: b.context.isEmpty ? nil : b.context,
-                                       after_cmd: after, bundle: bundle, keys_bundle: keys, secure: secure ? true : nil)
+                                       after_cmd: after, bundle: bundle, keys_bundle: keys, secure: secure ? true : nil,
+                                       standard_no_default: standard ? true : nil)
                 self.send(EventType.axResult, AXResult(queryID: q.query_id, app: nil, elements: [], frame: size, focus: read))
             }
         }
@@ -1245,6 +1293,10 @@ public final class ClientSession {
         }
         if q.focus == true {
             answerFocus(q)
+            return
+        }
+        if let queryName = q.name, !queryName.isEmpty {
+            answerNamed(q, name: queryName)
             return
         }
         // A session with a target app answers about that target only (in
@@ -1289,7 +1341,7 @@ public final class ClientSession {
         // extra) is the app on screen: the answer reads it, as the
         // whole-screen table does (Executor.elementApp), not the app in front.
         let drive = executor.mode != .background && executor.mode != .dryRun
-        let panelPID = executor.menuBarPanelPID
+        let panelPID = executor.screenPanelPID
         let panel: () -> NSRunningApplication? = target == nil && bound == nil && drive
             ? { panelPID().flatMap { NSRunningApplication(processIdentifier: $0) } } : { nil }
         // With no target app, a source whose table is hidden (a password
@@ -1307,6 +1359,154 @@ public final class ClientSession {
                 self.send(EventType.axResult, AXResult(queryID: q.query_id, app: name, elements: els, windows: wins,
                                                           frame: mapping.map { [$0.shotW, $0.shotH] }, covers: covers))
                 self.events.axQuery(q, els.count, Date().timeIntervalSince(t0) * 1000)
+            }
+        }
+    }
+
+    /// Filter overflow named-lookup candidates on whole-screen sessions: drop
+    /// any element covered by another app's window (even for a task target app,
+    /// since `ax.result` carries no `covered` list and covered overflow controls
+    /// must never be pressed blindly). Pure helper for tests.
+    static func filterNamedEntries<Ref>(
+        _ entries: [ElementEntry<Ref>], targetSet: Bool, appPID: Int32?, windows: [ScreenTableFilter.Window]
+    ) -> [ElementEntry<Ref>] {
+        guard !targetSet, let pid = appPID else { return entries }
+        return entries.filter { ScreenTableFilter.uncovered($0.snapshot, layer: $0.info.layer, pid: pid, windows: windows) }
+    }
+
+    /// Enable Apple Vision OCR fallback when `AXSearch.findNamed` finds zero
+    /// Accessibility matches. Strictly disabled on secure/password fields.
+    var ocrFallbackEnabled = true
+    /// Latest masked/redacted captured frame JPEG and its mapping, for local
+    /// on-device Vision OCR fallback.
+    var latestFrameJPEG: (data: Data, mapping: Mapping, seq: UInt32)?
+    /// OCR-resolved target tables registered for `press #N`, bounded to 8.
+    var ocrTables: [String: (appPID: pid_t?, mapping: Mapping, matches: [Int: VisionOCR.Match])] = [:]
+    var ocrTableOrder: [String] = []
+    var ocrTableSerial = 0
+    static let maxOCRTables = 8
+
+    /// Injectable Vision OCR lookup seam for tests. Defaults to on-device
+    /// `VisionOCR.findNamed` bounded to the active window crop, excluding
+    /// secure fields.
+    var findNamedByOCR: (String, NSRunningApplication?, Mapping, Data) -> [VisionOCR.Match] = { query, app, mapping, jpeg in
+        guard let image = VisionOCR.decodeCGImage(from: jpeg) else { return [] }
+        let crop = VisionOCR.activeWindowShotRect(of: app, mapping: mapping)
+        let excluded = app.map { VisionOCR.secureFieldShotRects(pid: $0.processIdentifier, mapping: mapping) } ?? []
+        return VisionOCR.findNamed(query: query, in: image, mapping: mapping, cropRect: crop, excludingShotRects: excluded)
+    }
+
+    /// Injectable check for whether `app`'s current focus is a password field.
+    var focusedIsSecureForOCR: (NSRunningApplication?) -> Bool = { app in
+        guard let app else { return false }
+        let root = AXNode.application(pid: app.processIdentifier)
+        AXUIElementSetMessagingTimeout(root.element, 0.1)
+        return AXFocusReader.focusedNode(pid: app.processIdentifier)?.isSecure == true
+    }
+
+    /// Injectable secure-field pixel rects for pre-click OCR verification.
+    var secureShotRectsForOCR: (pid_t, Mapping) -> [CGRect] = { pid, mapping in
+        VisionOCR.secureFieldShotRects(pid: pid, mapping: mapping)
+    }
+
+    func registerOCRTable(_ matches: [VisionOCR.Match], appPID: pid_t?, mapping: Mapping) -> (tableID: String, elements: [AXElementInfo]) {
+        ocrTableSerial += 1
+        let tableID = "ocr_\(ocrTableSerial)"
+        var byNumber: [Int: VisionOCR.Match] = [:]
+        var infos: [AXElementInfo] = []
+        for (idx, m) in matches.enumerated() {
+            let n = idx + 1
+            byNumber[n] = m
+            infos.append(VisionOCR.elementInfo(for: m, n: n))
+        }
+        ocrTables[tableID] = (appPID, mapping, byNumber)
+        ocrTableOrder.append(tableID)
+        while ocrTableOrder.count > Self.maxOCRTables {
+            let oldest = ocrTableOrder.removeFirst()
+            ocrTables[oldest] = nil
+        }
+        return (tableID, infos)
+    }
+
+    /// `ax.query` with `name`: search the app's full accessibility tree past
+    /// the 150-row table cap for visible controls matching `name`, register
+    /// the matches in `tables`, and reply with numbered `elements` + `table`.
+    /// When AX finds zero matches and OCR is safe (no Secure Input, no
+    /// password manager, no focused secure field), falls back to on-device
+    /// Apple Vision OCR bounded to the active window crop.
+    func answerNamed(_ q: AXQuery, name queryName: String) {
+        let mapping = latest
+        let size = mapping.map { [$0.shotW, $0.shotH] }
+        if privateUnbound || mapping == nil {
+            send(EventType.axResult, AXResult(queryID: q.query_id, app: nil, elements: [], frame: size))
+            events.axQuery(q, 0, 0)
+            return
+        }
+        let t0 = Date()
+        let target = config.targetApp
+        let bound = config.isPrivate ? capturer?.bound : nil
+        let screenAppLookup = screenTableApp
+        let hides = sourceHidden
+        let windows = screenWindows
+        let menuOpener = executor.openMenuOpener
+        let ocrOn = ocrFallbackEnabled
+        let frameSnap = latestFrameJPEG
+        let runOCR = findNamedByOCR
+        let secureInputCheck = secureInputOn
+        let secureFocusCheck = focusedIsSecureForOCR
+        let appLookup = appForAX
+        axWork.async { [weak self] in
+            let resolvedApp = target == nil ? screenAppLookup() : appLookup(target, bound)
+            let isHidden = resolvedApp.map { hides($0) } ?? false
+            let app = isHidden ? nil : resolvedApp
+            let windowList = target == nil && app != nil ? windows() : []
+            let (appName, found) = AXSearch.findNamed(of: app, name: queryName, mapping: mapping, menuOpener: menuOpener)
+            let rawEntries: [ElementEntry<AXNode>] = found.compactMap { node, info in
+                guard let snap = ElementReader.snapshot(node) else { return nil }
+                return ElementEntry(info: info, actionable: ElementReader.actionable.contains(info.role),
+                                    snapshot: snap, ref: node)
+            }
+            let entries = Self.filterNamedEntries(rawEntries, targetSet: target != nil,
+                                                  appPID: app?.processIdentifier, windows: windowList)
+            let (numbered, _) = ElementOrdering.numbered(entries, limit: 24)
+            var ocrMatches: [VisionOCR.Match] = []
+            if numbered.isEmpty, ocrOn, let app, let m = mapping,
+               let snap = frameSnap, snap.mapping == m,
+               VisionOCR.isSafeForOCR(secureInput: secureInputCheck(),
+                                      focusedIsSecure: secureFocusCheck(app),
+                                      sourceHidden: isHidden) {
+                let rawOCR = runOCR(queryName, app, m, snap.data)
+                if target == nil {
+                    let pid = app.processIdentifier
+                    ocrMatches = rawOCR.filter { match in
+                        let r = match.globalRect
+                        let s = ElementSnapshot(role: "AXButton", name: match.text,
+                                                frame: [Double(r.minX), Double(r.minY), Double(r.width), Double(r.height)],
+                                                enabled: true, pid: pid)
+                        return ScreenTableFilter.uncovered(s, layer: nil, pid: pid, windows: windowList)
+                    }
+                } else {
+                    ocrMatches = rawOCR
+                }
+            }
+            let ms = Date().timeIntervalSince(t0) * 1000
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if !numbered.isEmpty {
+                    let tableID = self.tables.add(numbered)
+                    self.send(EventType.axResult, AXResult(queryID: q.query_id, app: appName,
+                                                           elements: numbered.map(\.info), frame: size, table: tableID))
+                    self.events.axQuery(q, numbered.count, ms)
+                } else if !ocrMatches.isEmpty, let m = mapping {
+                    let (tableID, elements) = self.registerOCRTable(ocrMatches, appPID: app?.processIdentifier, mapping: m)
+                    self.send(EventType.axResult, AXResult(queryID: q.query_id, app: app?.localizedName,
+                                                           elements: elements, frame: size, table: tableID))
+                    self.events.axQuery(q, elements.count, ms)
+                } else {
+                    self.send(EventType.axResult, AXResult(queryID: q.query_id, app: appName,
+                                                           elements: [], frame: size, table: nil))
+                    self.events.axQuery(q, 0, ms)
+                }
             }
         }
     }
@@ -1358,6 +1558,7 @@ public final class ClientSession {
         frames[f.seq] = f.mapping
         if frames.count > 64, let oldest = frames.keys.min() { frames[oldest] = nil }
         latest = f.mapping
+        latestFrameJPEG = (f.jpeg, f.mapping, f.seq)
         events.frame(f)
         refreshElements(seq: f.seq, mapping: f.mapping)
     }
@@ -1365,7 +1566,7 @@ public final class ClientSession {
     // MARK: element tables (ax.elements)
 
     var tables = ElementTableStore<AXNode>()
-    var lastTable: (id: String, entries: [ElementEntry<AXNode>], size: [Int], app: String?, covered: [Int]?)?
+    var lastTable: (id: String, entries: [ElementEntry<AXNode>], size: [Int], app: String?, covered: [Int]?, menuBar: [String]?)?
     var readingElements = false
     var pendingElements: (seq: UInt32, mapping: Mapping)?
     public private(set) var elementReads: [Double] = []  // ms per table read, for logs and benches
@@ -1374,9 +1575,9 @@ public final class ClientSession {
     /// table of the one app commands go to (Executor.elementApp), named in
     /// `app`. Private mode always has a target app, so it never gets here.
     var screenTables: Bool { config.targetApp == nil && config.captureMode == .screen && !config.isPrivate }
-    /// The app a whole-screen table is read from. Replaceable in tests.
-    lazy var screenTableApp: () -> NSRunningApplication? = { [unowned self] in
-        self.executor.elementApp().flatMap { NSRunningApplication(processIdentifier: $0) }
+    /// The app a whole-screen table is read from (called off the main thread). Replaceable in tests.
+    lazy var screenTableApp: () -> NSRunningApplication? = { [weak self] in
+        self?.executor.elementApp().flatMap { NSRunningApplication(processIdentifier: $0) }
     }
     /// Every table as it is about to go out (tests).
     var tablePublished: ([AXElementInfo], String?, [Int]?) -> Void = { _, _, _ in }
@@ -1392,6 +1593,8 @@ public final class ClientSession {
         -> (entries: [ElementEntry<AXNode>], truncated: Bool) = { [weak self] app, mapping, keep in
             ElementReader.table(of: app, mapping: mapping, keep: keep, menuOpener: self?.executor.openMenuOpener)
         }
+    /// Top-level menu bar titles of the table's app, read off the main thread. Replaceable in tests.
+    var readMenuBar: (NSRunningApplication?) -> [String] = { AXSearch.menuBarTitles(of: $0) }
     /// Windows on screen now that can cover an element (normal ones and those
     /// above, such as a system prompt), front to back, Freefall's own left
     /// out (read off the main thread). Replaceable in tests.
@@ -1510,21 +1713,26 @@ public final class ClientSession {
         }
         readingElements = true
         let target = config.targetApp
-        let screenApp = target == nil ? screenTableApp() : nil
+        let screenAppLookup = screenTableApp
         let hides = sourceHidden  // read with the table, off the main thread (window list, AX)
         // Whole screen: the covered elements of the task's target app are
         // listed (marked), those of any other app are not read out at all.
         // Only once the user accepted the disclosure that names it (its scope).
-        let taskTarget = coveredTextAllowed() && (screenApp.map {
-            Self.isTaskTarget(appName: $0.localizedName, bundlePath: $0.bundleURL?.path, taskTitle: userTaskTitle,
-                              opened: executor.openedApps)
-        } ?? false)
+        let allowCoveredText = coveredTextAllowed()
+        let taskTitle = userTaskTitle
+        let opened = executor.openedApps
         let read = readTable
+        let menuBarOf = readMenuBar
         let containersOf = readTableContainers
         let windows = screenWindows
         let clock = self.clock
         axWork.async { [weak self] in
             let t0 = Date()
+            let screenApp = target == nil ? screenAppLookup() : nil
+            let taskTarget = allowCoveredText && (screenApp.map {
+                Self.isTaskTarget(appName: $0.localizedName, bundlePath: $0.bundleURL?.path, taskTitle: taskTitle,
+                                  opened: opened)
+            } ?? false)
             let app = target == nil ? screenApp.flatMap { hides($0) ? nil : $0 } : AXSearch.app(target: target, bound: bound)
             var keep: ((ElementSnapshot, AXElementInfo) -> Bool)?
             var isCovered: ((ElementSnapshot, AXElementInfo) -> Bool)?
@@ -1536,6 +1744,7 @@ public final class ClientSession {
                 if taskTarget { isCovered = covered } else { keep = { !covered($0, $1) } }
             }
             let (entries, truncated) = read(app, mapping, keep)
+            let menuBar = menuBarOf(app)
             let readT = clock.now()  // the app may have moved on since the frame: the brain pairs by this time
             let containers = containersOf(entries)
             let coveredRows = isCovered.map { f in entries.filter { f($0.snapshot, $0.info) }.compactMap(\.info.n) }
@@ -1548,7 +1757,8 @@ public final class ClientSession {
                 self.elementReads.append(ms)
                 if self.elementReads.count > 200 { self.elementReads.removeFirst(100) }
                 self.publishTable(seq: seq, mapping: mapping, entries: entries, truncated: truncated, app: name,
-                                  covered: coveredRows.flatMap { $0.isEmpty ? nil : $0 }, readT: readT)
+                                  covered: coveredRows.flatMap { $0.isEmpty ? nil : $0 }, readT: readT,
+                                  menuBar: menuBar.isEmpty ? nil : menuBar)
                 if let next = self.pendingElements {
                     self.pendingElements = nil
                     self.refreshElements(seq: next.seq, mapping: next.mapping)
@@ -1558,7 +1768,7 @@ public final class ClientSession {
     }
 
     func publishTable(seq: UInt32, mapping: Mapping, entries read: [ElementEntry<AXNode>], truncated: Bool, app: String? = nil,
-                      covered: [Int]? = nil, readT: Double? = nil) {
+                      covered: [Int]? = nil, readT: Double? = nil, menuBar: [String]? = nil) {
         // Password fields carry no text at all, covered or in view, in a
         // target app's table or a whole-screen one (the reader lists them by
         // role and frame; this holds whatever a reader gives).
@@ -1573,7 +1783,7 @@ public final class ClientSession {
         // when the table goes out as unchanged.
         recordFrameMenuItems(seq: seq, entries: entries)
         let size = [mapping.shotW, mapping.shotH]
-        if let last = lastTable, last.size == size, last.app == app, last.covered == covered,
+        if let last = lastTable, last.size == size, last.app == app, last.covered == covered, last.menuBar == menuBar,
            ElementOrdering.sameTable(last.entries, entries) {
             // No read_t: the brain keeps the first read's time, as these
             // contents were already on screen then.
@@ -1581,9 +1791,10 @@ public final class ClientSession {
             return
         }
         let id = tables.add(entries)
-        lastTable = (id, entries, size, app, covered)
+        lastTable = (id, entries, size, app, covered, menuBar)
         send(EventType.axElements, AXElements(table: id, frameSeq: seq, frame: size, elements: entries.map(\.info),
-                                              truncated: truncated ? true : nil, app: app, covered: covered, readT: readT))
+                                              truncated: truncated ? true : nil, app: app, covered: covered, readT: readT,
+                                              menuBar: menuBar))
         // The table changed after its frame was taken: a frame captured after
         // the read goes out now, so the brain's wait for one lasts about a
         // frame, not a heartbeat.
@@ -1923,6 +2134,7 @@ public final class ClientSession {
         if unbound {
             lastFocus = nil  // the focus of a process no longer (or not yet) shared
         } else if axTrusted(), !readingFocus {
+            syncAXWatcherTarget()
             readingFocus = true
             let app = appForAX(config.targetApp, capturer?.bound)
             let after = lastRanCmd
@@ -1992,6 +2204,7 @@ public final class ClientSession {
             if let l = try? env.payload(LabelUpdated.self) {
                 // The first response can take seconds. A confirmation
                 // is waiting for the user to click or type.
+                let interrupted = takeoverPending && l.label == "Paused"
                 planning = l.label == "Thinking" || l.label == "Working"
                 if l.label == "Paused" || l.label == "Listening" {
                     takeoverPending = false
@@ -1999,10 +2212,16 @@ public final class ClientSession {
                 }
                 // "Paused" ends the turn; "Listening" is only the resting label
                 // and leaves a transcription in flight alone.
+                // A stop from the previous turn can arrive after Talk went down.
+                // Keep the new recording visible after releasing any held input.
+                if l.label == "Paused", !stopped, live == nil, microphoneCapturing { return }
                 if l.label == "Paused" { cancelOnDeviceSpeech() }
                 // The brain's "Paused" answering the user's stop keeps "Stopped" on screen.
                 if !(stopped && l.label == "Paused") {
                     overlay?.model.setLabel(Self.shownLabel(l.label, microphoneOpen: microphoneCapturing), detail: l.detail)
+                }
+                if interrupted && !stopped {
+                    overlay?.model.say("Keyboard or pointer input stopped the task. Hold Talk to try again.")
                 }
                 events.label(l)
             }
@@ -2152,6 +2371,7 @@ public final class ClientSession {
         if let o = overlay {
             o.model.requestConfirm(id: r.confirm_id, summary: r.summary,
                                    countdown: Self.confirmWait(requested: r.countdown_s, limit: confirmCountdown))
+            o.presentConfirmation()
         } else {
             let ok = config.autoConfirm ?? false
             events.log("confirmation \(public: ok ? "approved" : "denied") by --confirm policy")
@@ -2529,7 +2749,8 @@ public final class ClientSession {
                     }
                     return
                 }
-                out = backend.execute(command, mapping: mapping, confirmed: cmd.confirmed == true, activate: cmd.activate == true)
+                out = backend.execute(command, mapping: mapping, confirmed: cmd.confirmed == true,
+                                      localMenu: cmd.local_menu == true, activate: cmd.activate == true)
             } else if let draft {
                 out = backend.executeDraft(command, mapping: mapping, front: front, destination: draft)
             } else if literal, case .type = command {
@@ -2537,7 +2758,8 @@ public final class ClientSession {
             } else if let folders, case .open(let name) = command {
                 out = backend.voiceOpen(name, context: folders, mapping: mapping)
             } else {
-                out = backend.execute(command, mapping: mapping, confirmed: cmd.confirmed == true, activate: cmd.activate == true)
+                out = backend.execute(command, mapping: mapping, confirmed: cmd.confirmed == true,
+                                      localMenu: cmd.local_menu == true, activate: cmd.activate == true)
             }
             // NSWorkspace acknowledges a launch before Finder navigates.
             // Poll on the worker, never repeat the open or advance on stale state.
@@ -2869,28 +3091,122 @@ public final class ClientSession {
     /// `press #N` and friends: resolve N in the table the brain named, then
     /// re-read and act on the executor's queue (never on the main thread).
     func runElement(_ cmd: WireCommand, _ command: Command, backend: Executor, ticket: UUID) {
-        guard let ref = cmd.element, ref.n == command.element, let entry = tables.lookup(table: ref.table, n: ref.n) else {
-            // An unknown or dropped table: the brain replans on a newer one.
+        guard let ref = cmd.element, ref.n == command.element else {
             finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
             return
         }
-        let mapping = latest
-        if let o = overlay, let c = entry.snapshot.center, config.flyToTargets, !command.isShow {
-            o.model.fly(to: CGPoint(x: c.x, y: c.y))
+        if let entry = tables.lookup(table: ref.table, n: ref.n) {
+            let mapping = latest
+            if let o = overlay, let c = entry.snapshot.center, config.flyToTargets, !command.isShow {
+                o.model.fly(to: CGPoint(x: c.x, y: c.y))
+            }
+            work.async { [weak self] in
+                // Stopped while this waited on the queue: post nothing.
+                guard let self, self.generation == ticket else { return }
+                let out = backend.executeElement(command, node: entry.ref, expected: entry.snapshot, mapping: mapping,
+                                                 axOnly: cmd.ax_only == true, confirmed: cmd.confirmed == true,
+                                                 toggle: cmd.toggle == true)
+                DispatchQueue.main.async {
+                    guard self.generation == ticket else { return }
+                    if out.ok, case .draw(let d) = command, let area = out.area {
+                        self.runDraw(cmd, d, mapping: mapping, element: (entry.ref, area), ticket: ticket)
+                        return
+                    }
+                    if out.ok, command.isShow { self.show(command, mapping: mapping, outcome: out) }
+                    let current = self.inFlight?.cmd_id == cmd.cmd_id
+                    self.finish(cmd, out)
+                    self.reportAfterPointer(command, mode: backend.mode, out: out, current: current)
+                }
+            }
+            return
         }
+        if let ocrTable = ocrTables[ref.table], let match = ocrTable.matches[ref.n] {
+            runOCRElement(cmd, command, match: match, appPID: ocrTable.appPID, mapping: ocrTable.mapping,
+                          backend: backend, ticket: ticket)
+            return
+        }
+        // An unknown or dropped table: the brain replans on a newer one.
+        finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
+    }
+
+    /// Execute a Vision OCR fallback target registered by `answerNamed`.
+    /// Never bypasses `ax_only`, mapping freshness, whole-screen frontmost /
+    /// window-occlusion checks, or secure-field exclusion (even when confirmed).
+    func runOCRElement(_ cmd: WireCommand, _ command: Command, match: VisionOCR.Match, appPID: pid_t?,
+                       mapping: Mapping, backend: Executor, ticket: UUID) {
+        guard case .pressElement = command else {
+            finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
+            return
+        }
+        if cmd.ax_only == true {
+            finish(cmd, Executor.axFocusFailed)
+            return
+        }
+        guard latest == mapping else {
+            finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
+            return
+        }
+        if let o = overlay, config.flyToTargets {
+            o.model.fly(to: match.centerGlobal)
+        }
+        let wholeScreen = config.targetApp == nil
+        let secureInputCheck = secureInputOn
+        let secureRectsCheck = secureShotRectsForOCR
+        let windowsCheck = screenWindows
+        let frontCheck = frontPID
         work.async { [weak self] in
-            // Stopped while this waited on the queue: post nothing.
             guard let self, self.generation == ticket else { return }
-            let out = backend.executeElement(command, node: entry.ref, expected: entry.snapshot, mapping: mapping,
-                                             axOnly: cmd.ax_only == true, confirmed: cmd.confirmed == true,
-                                             toggle: cmd.toggle == true)
-            DispatchQueue.main.async {
-                guard self.generation == ticket else { return }
-                if out.ok, case .draw(let d) = command, let area = out.area {
-                    self.runDraw(cmd, d, mapping: mapping, element: (entry.ref, area), ticket: ticket)
+            func refuse(_ out: ExecOutcome) {
+                DispatchQueue.main.async {
+                    guard self.generation == ticket else { return }
+                    self.finish(cmd, out)
+                }
+            }
+            // (a) Mapping freshness: frame geometry must not have changed since lookup.
+            guard self.currentLatestMapping() == mapping else {
+                refuse(ExecOutcome(ok: false, error: "stale_target", via: "none"))
+                return
+            }
+            // (b) Whole-screen mode: target app must still be frontmost and the
+            //     OCR target rect must still be uncovered by any other window.
+            if wholeScreen {
+                guard let pid = appPID, frontCheck() == pid else {
+                    refuse(ExecOutcome(ok: false, error: "stale_target", via: "none"))
                     return
                 }
-                if out.ok, command.isShow { self.show(command, mapping: mapping, outcome: out) }
+                let r = match.globalRect
+                let snap = ElementSnapshot(
+                    role: "AXButton", name: match.text,
+                    frame: [Double(r.minX), Double(r.minY), Double(r.width), Double(r.height)],
+                    enabled: true, pid: pid
+                )
+                if !ScreenTableFilter.uncovered(snap, layer: nil, pid: pid, windows: windowsCheck()) {
+                    refuse(ExecOutcome(ok: false, error: "stale_target", via: "none",
+                                       observed: ["detail": "covered_by_window"]))
+                    return
+                }
+            }
+            // (c) ALWAYS enforce Secure Input and password-field exclusion on
+            //     OCR clicks, even when `cmd.confirmed == true` (OCR never
+            //     targets password fields).
+            if secureInputCheck() {
+                refuse(Executor.secureFieldRefusal)
+                return
+            }
+            if let pid = appPID {
+                let excluded = secureRectsCheck(pid, mapping)
+                if VisionOCR.overlapsExcluded(match.shotRect, excluded: excluded) {
+                    refuse(Executor.secureFieldRefusal)
+                    return
+                }
+            }
+            let pt = match.centerShot
+            var out = backend.execute(.click(x: pt.x, y: pt.y, button: .left, count: 1),
+                                      mapping: mapping, confirmed: cmd.confirmed == true)
+            out.observed["ocr_source"] = "vision"
+            out.observed["ocr_confidence"] = String(format: "%.2f", match.confidence)
+            DispatchQueue.main.async {
+                guard self.generation == ticket else { return }
                 let current = self.inFlight?.cmd_id == cmd.cmd_id
                 self.finish(cmd, out)
                 self.reportAfterPointer(command, mode: backend.mode, out: out, current: current)

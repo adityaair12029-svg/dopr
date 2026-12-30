@@ -17,7 +17,7 @@ from .. import activity, draw
 from ..act.quartz import DryRunBackend
 from ..act.events import sync_held
 from ..act.executor import Executor, ExecResult, take_copied_text
-from ..brain import loop as loop_mod
+from ..brain import done_proof, done_state, loop as loop_mod
 from ..brain.loop import (
     NO_ACKNOWLEDGEMENT,
     QUESTION_TASK,
@@ -304,15 +304,23 @@ class WireGate(SafetyGate):
         # asks even with confirmations off.
         if verdict.force and verdict.reason != target and not said:
             what += f" ({verdict.reason})"
-        approved = await s.request(
-            key,
-            "confirm.request",
-            60,
-            confirm_id=key,
-            cmd_id=s.cmd_id,
-            summary=what + (" (held: " + ", ".join(sorted(self.held)) + ")" if self.held else ""),
-            countdown_s=60,
-        )
+        live = getattr(s, "live", None)
+        if live is not None and hasattr(live, "enter_safety_pause"):
+            await live.enter_safety_pause(reason="confirm")
+        approved = None
+        try:
+            approved = await s.request(
+                key,
+                "confirm.request",
+                60,
+                confirm_id=key,
+                cmd_id=s.cmd_id,
+                summary=what + (" (held: " + ", ".join(sorted(self.held)) + ")" if self.held else ""),
+                countdown_s=60,
+            )
+        finally:
+            if live is not None and hasattr(live, "exit_safety_pause"):
+                await live.exit_safety_pause(approved=approved is True)
         await s.label("Working")
         return approved is True
 
@@ -366,7 +374,12 @@ class MissingKey(ValueError):
         if os.environ.get("FREEFALL_APP_KEYS") is not None:
             # Freefall.app started this brain (cli.APP_KEYS_ENV) and strips
             # inherited keys from it: a variable would never reach it.
-            super().__init__(f"No key for {name}. Paste it in Settings > Models.")
+            if vendor == "anthropic":
+                super().__init__(
+                    f"No key for {name}. Settings > Models. A Claude subscription does not include API access."
+                )
+            else:
+                super().__init__(f"No key for {name}. Paste it in Settings > Models.")
         elif platform == "windows":
             # The Windows client has no settings screen. The brain keeps the
             # user's environment, and setx keeps the key for every later start.
@@ -550,6 +563,8 @@ class WireSink(Executor):
                 # The line took the gate's fast path: no click or keys at the
                 # element's centre if AX focus fails (ax_focus_failed).
                 item["ax_only"] = True
+        if cmd.verb == "menu" and cmd.args.get("local_menu"):
+            item["local_menu"] = True
         if cmd.args.get("confirmed"):
             # The user said yes to this line: the client types into a
             # password field only then.
@@ -1435,6 +1450,9 @@ class SessionBrain(Brain):
             if isinstance(r, list) and len(r) == 4 and all(type(v) is int for v in r) and r[2] > 0 and r[3] > 0
         ]
 
+    def can_query_controls(self):
+        return "ax.query" in getattr(self.executor.s, "capabilities", ())
+
     async def read_controls(self):
         """The app's controls with their values, from the client's own
         accessibility read (`ax.query`: the target app, or the frontmost app
@@ -1460,6 +1478,44 @@ class SessionBrain(Brain):
         if elements is None or not app or (front and app != front and app != shown):
             return None
         return elements
+
+    def supports_ocr_named(self) -> bool:
+        return "ax.ocr" in getattr(self.executor.s, "capabilities", ())
+
+    async def find_named_controls(self, name: str, frame):
+        """Full-tree named lookup past the 150-row table cap (`ax.query` with
+        `name`). Returns an ElementTable backed by the client's registered
+        table id so `press #N` executes with the same safety gate and re-check,
+        or None when unsupported or empty."""
+        from ..elements import parse_table
+
+        s = self.executor.s
+        if "ax.query" not in getattr(s, "capabilities", ()):
+            return None
+        try:
+            reply = await s.named_query(name)
+        except Exception:
+            return None
+        if not isinstance(reply, dict):
+            return None
+        table_id = reply.get("table")
+        els = reply.get("elements")
+        if not isinstance(table_id, str) or not table_id or not isinstance(els, list) or not els:
+            return None
+        if reply.get("frame") != [frame.width, frame.height]:
+            return None
+        try:
+            return parse_table(
+                {
+                    "table": table_id,
+                    "frame_seq": frame.seq,
+                    "frame": [frame.width, frame.height],
+                    "app": reply.get("app"),
+                    "elements": els,
+                }
+            )
+        except ValueError:
+            return None
 
     def clicks_keep_app(self):
         """Keys go to the target's process whatever a click hits: Background
@@ -1602,6 +1658,12 @@ class SessionBrain(Brain):
             return None
         return el
 
+    def _focus_after_last_command(self) -> bool:
+        s = self.executor.s
+        sent = getattr(s, "sent_cmd_id", None)
+        focus = s.state.get("ax_focus")
+        return sent is not None and isinstance(focus, dict) and focus.get("after_cmd") == sent
+
     def _focus_report_pending(self) -> bool:
         """True when the client reports `ax_focus`, the last sent command moved
         focus, and the latest `ax_focus` report still predates that command."""
@@ -1685,6 +1747,9 @@ class SessionBrain(Brain):
     def _report_element(self) -> dict | None:
         f = self.executor.s.state.get("ax_focus")
         return _report_element(f) if isinstance(f, dict) else None
+
+    def _focus_read_elsewhere(self) -> bool:
+        return self._read_in_another_app()
 
     def focus_due(self) -> bool:
         """A focus report is on its way and none counts yet: the client
@@ -1785,6 +1850,8 @@ class SessionBrain(Brain):
         if why:
             return None
         el = _report_element(f)
+        if f.get("standard_no_default") is True:
+            el["standard_no_default"] = True
         if f.get("secure") is True:
             el["role"] = "AXSecureTextField"
         # As the client read it, for its check right before the key goes out
@@ -2444,10 +2511,18 @@ class SessionBrain(Brain):
             and not question_task(task)
             and not demo_planner(sink.provider)
         )
+        # A new brain owns each follow-up. Record the dependency before
+        # awaiting the planner, so cancellation cannot erase an unfinished save.
+        session = sink.s if isinstance(sink, WireSink) and not self.cfg.dry_run and not self.cfg.guide else None
+        if session is not None:
+            self.unfinished_revision = done_state.revision_dependency(session.revision_pending, task)
+            session.revision_pending = self.unfinished_revision or done_proof.revision_task(task)
         if quiet:
             sink.quiet, sink.held_says = True, []
         try:
             result = await super().run(task, **kw)
+            if session is not None and result.status == "done" and session.planning is self:
+                session.revision_pending = False
         finally:
             if quiet:
                 sink.quiet = False

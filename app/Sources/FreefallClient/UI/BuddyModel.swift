@@ -75,7 +75,7 @@ public final class BuddyModel: ObservableObject {
         public var hoverStart: Double?
         /// When the user's pointer came to rest on the pill: set by a hover
         /// or move Freefall did not post, cleared when the pointer leaves or
-        /// Freefall moves it. A click on Now needs `pointerRest` of it.
+        /// Freefall moves it. A click on Allow needs `pointerRest` of it.
         public var restStart: Double?
         /// The control the pointer hovers, which owns `restStart`.
         public var hoverControl: ConfirmControl?
@@ -84,9 +84,9 @@ public final class BuddyModel: ObservableObject {
             return max(0, total - (time - start - paused))
         }
 
-        /// Whether a click on Now would count at `time` (Freefall's own input
+        /// Whether a click on Allow would count at `time` (Freefall's own input
         /// aside): the pill is `approveSettle` old and the user's pointer has
-        /// rested on it `pointerRest`. The pill dims Now until then.
+        /// rested on it `pointerRest`. The pill dims Allow until then.
         public func armed(at time: Double) -> Bool {
             time - start >= BuddyModel.approveSettle && restStart.map { time - $0 >= BuddyModel.pointerRest } ?? false
         }
@@ -127,6 +127,8 @@ public final class BuddyModel: ObservableObject {
     @Published public var micLevel: Double = 0
     @Published public var ink: [Ink] = []
     @Published public var visible = true
+    /// True while the active session captures the whole screen (not Private mode).
+    @Published public var sharingWholeScreen = false
     @Published public private(set) var burstStart: Double?
     @Published public private(set) var ripple: (point: CGPoint, time: Double)? {
         didSet {}
@@ -170,9 +172,15 @@ public final class BuddyModel: ObservableObject {
         return r.insetBy(dx: -16, dy: -16).contains(pointer)
     }
 
+    /// Whether the live pill currently displays the whole-screen sharing badge.
+    public var showsWholeScreenBadge: Bool {
+        ActivityIndicator.showsWholeScreenBadge(sharingWholeScreen: sharingWholeScreen, state: state)
+    }
+
     /// What the indicator shows now (ActivityIndicator.kind).
     public var indicatorKind: ActivityIndicator.Kind {
-        ActivityIndicator.kind(state: state, companionOn: visible, confirmPending: confirm != nil)
+        ActivityIndicator.kind(state: state, companionOn: visible, confirmPending: confirm != nil,
+                               sharingWholeScreen: sharingWholeScreen)
     }
 
     /// True while something besides the idle breath is animating: flying,
@@ -281,7 +289,7 @@ public final class BuddyModel: ObservableObject {
     /// input already on its way (a Return from the agent's typed line, a
     /// click near where the pill appears) cannot press it.
     public static let approveSettle = 1.0
-    /// A click or key on Now also needs the user's pointer resting on the
+    /// A click or key on Allow also needs the user's pointer resting on the
     /// pill this long first. The pill stops just below where the pointer
     /// was, so a click on its way to the window underneath can cross it;
     /// resting there pauses the countdown, so this costs no time. Pointer
@@ -319,7 +327,7 @@ public final class BuddyModel: ObservableObject {
     public func requestConfirm(id: String, summary: String, countdown: Double) {
         confirm = Confirm(id: id, summary: summary, total: max(1, countdown), start: clock())
         set(state: .waiting, text: "Waiting for you")
-        Announcer.shared.announce("Freefall wants to \(summary.lowercased()) in \(Int(countdown)) seconds", high: true)
+        Announcer.shared.announce("Freefall wants to \(summary.lowercased()). Cancels in \(Int(countdown)) seconds", high: true)
     }
 
     /// A "no" always counts, at once. A "yes" counts only from the user:
@@ -591,7 +599,10 @@ public final class BuddyModel: ObservableObject {
         }
         if let r = stateReset, t > r { stateReset = nil; set(state: .idle, text: "") }
         if let b = bubble, b.expired(at: t) { bubble = nil }
-        if let c = confirm, c.remaining(at: t) <= 0 { answerConfirm(false) }  // time-out means no
+        if let c = confirm, c.remaining(at: t) <= 0 {
+            answerConfirm(false)
+            showError("Timed out. Action cancelled.")
+        }
         if ink.contains(where: { $0.until < t }) { ink.removeAll { $0.until < t } }
         if let h = holdUntil, t >= h { holdUntil = nil; velocity = .zero }
         if let r = ripple, t - r.time > 0.6 { ripple = nil }
