@@ -31,9 +31,9 @@ import Testing
     state.autoStartBrain = false
     let url = try #require(URL(string: "ws://127.0.0.1:8765/v1/session"))
     state.textRecognitionEnabled = false
-    #expect(state.sessionConfig(at: url)?.textRecognitionEnabled == false)
+    #expect(state.sessionConfig(at: url).textRecognitionEnabled == false)
     state.textRecognitionEnabled = true
-    #expect(state.sessionConfig(at: url)?.textRecognitionEnabled == true)
+    #expect(state.sessionConfig(at: url).textRecognitionEnabled == true)
 }
 
 @MainActor

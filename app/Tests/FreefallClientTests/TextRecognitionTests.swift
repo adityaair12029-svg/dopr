@@ -186,6 +186,19 @@ private func testProcess() async throws -> (app: NSRunningApplication, name: Str
         #expect(entries.filter { $0.info.source == "text" }.map(\.info.label) == ["Export"])
     }
 
+    @Test func wholeScreenKeepDropsCoveredRecognizedRows() {
+        let app = NSRunningApplication.current
+        let fake = FakeTextRecognizer([
+            RecognizedText(text: "Visible", rect: CGRect(x: 100, y: 100, width: 80, height: 20)),
+            RecognizedText(text: "Covered", rect: CGRect(x: 300, y: 100, width: 80, height: 20)),
+        ])
+        let (entries, _, _) = ElementReader.table(of: app, mapping: unitMapping, jpeg: Data([0xFF, 0xD8]),
+                                                  recognizer: fake, keep: { snap, _ in
+            snap.center.map { $0.x < 250 } ?? false
+        })
+        #expect(entries.filter { $0.info.source == "text" }.map(\.info.label) == ["Visible"])
+    }
+
     @Test func textRecognitionRunsOnlyBelowTextThreshold() {
         var full = Array(repeating: axRow(), count: ElementReader.textThreshold)
         let skipped = FakeTextRecognizer([RecognizedText(text: "Export", rect: CGRect(x: 100, y: 100, width: 80, height: 20))])
@@ -402,7 +415,7 @@ private func testProcess() async throws -> (app: NSRunningApplication, name: Str
         cfg.textRecognizer = fake
         let s = ClientSession(config: cfg)
         var logs: [String] = []
-        s.events.log = { logs.append($0) }
+        s.events.log = { logs.append($0.text) }
         s.refreshElements(seq: 1, mapping: unitMapping, jpeg: Data([0xFF, 0xD8]))
         #expect(await waitUntil { !s.elementReads.isEmpty })
         #expect(fake.calls == 1)

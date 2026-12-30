@@ -63,8 +63,8 @@ let package = Package(
                 .linkedFramework("Carbon"),
                 .linkedFramework("CoreAudio"),
                 .linkedFramework("AudioToolbox"),
-                .linkedFramework("Vision"),
                 .linkedFramework("ServiceManagement"),
+                .linkedFramework("Vision"),
             ]
         ),
         .executableTarget(
