@@ -36,6 +36,8 @@ _VENDOR_LABELS: dict[str, str] = {
     "openai-responses": "OpenAI",
     "chatgpt": "OpenAI",
     "codex": "OpenAI",
+    "agy": "Google (Antigravity)",
+    "antigravity": "Google (Antigravity)",
     "anthropic": "Anthropic",
     "gemini": "Google",
     "google": "Google",

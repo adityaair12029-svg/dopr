@@ -42,7 +42,13 @@ public enum AgentCLI: String, CaseIterable, Sendable {
     }
 
     /// An explicit path for this CLI (absolute; nothing else is tried).
-    public var explicitVariable: String? { self == .codex ? "FREEFALL_CODEX_BIN" : nil }
+    public var explicitVariable: String? {
+        switch self {
+        case .codex: return "FREEFALL_CODEX_BIN"
+        case .antigravity: return "FREEFALL_AGY_BIN"
+        case .claude: return nil
+        }
+    }
 
     /// What the card's button does.
     public var route: AgentRoute {
@@ -52,8 +58,7 @@ public enum AgentCLI: String, CaseIterable, Sendable {
         // Claude Free, Pro, Max or Ultra plan, so a signed-in Claude Code
         // leads to the Anthropic API key instead (docs/onboarding.md).
         case .claude: return .manual("Anthropic")
-        // No Antigravity route yet; Gemini with a key is the nearest one.
-        case .antigravity: return .manual("Gemini")
+        case .antigravity: return .provider("Antigravity")
         }
     }
 
@@ -62,7 +67,7 @@ public enum AgentCLI: String, CaseIterable, Sendable {
         switch self {
         case .codex: return "Your ChatGPT plan through the Codex CLI. No API key."
         case .claude: return "Anthropic lets only its own apps use a Claude plan. Add an Anthropic API key instead."
-        case .antigravity: return "Freefall cannot use Antigravity yet. A Gemini API key works today."
+        case .antigravity: return "Your Antigravity account through the agy CLI (ACP). No API key."
         }
     }
 
@@ -71,7 +76,7 @@ public enum AgentCLI: String, CaseIterable, Sendable {
         switch self {
         case .codex: return "Use ChatGPT"
         case .claude: return "Add Anthropic key"
-        case .antigravity: return "Add Gemini key"
+        case .antigravity: return "Use Antigravity"
         }
     }
 
@@ -293,5 +298,187 @@ public enum AgentAccounts {
     public static func signedIn(_ found: [AgentCLI: AgentAccount]) -> [AgentCLI] {
         // A subscription sign-in cannot authorize the API used by this app.
         AgentCLI.allCases.filter { $0 != .claude && found[$0]?.signedIn == true }
+    }
+
+    public struct ACPModel: Identifiable, Equatable, Sendable {
+        public let id: String
+        public let name: String
+        public init(id: String, name: String) { self.id = id; self.name = name }
+    }
+
+    public struct ACPModelEffort: Identifiable, Equatable, Sendable {
+        /// Full ACP `modelId` (e.g. `gemini-4-neon-low`).
+        public let id: String
+        /// Effort key (e.g. `low`, `medium`, `high`, `xhigh`).
+        public let effort: String
+        /// Short display label (e.g. `Low`, `Medium`, `High`, `XHigh`).
+        public let label: String
+        public init(id: String, effort: String, label: String) {
+            self.id = id; self.effort = effort; self.label = label
+        }
+    }
+
+    public struct ACPModelGroup: Identifiable, Equatable, Sendable {
+        /// Base model id (e.g. `gemini-4-neon`), or the full `modelId` when it has no effort variants.
+        public let id: String
+        /// Clean display name without trailing effort suffix (e.g. `Gemini Neon`).
+        public let name: String
+        public let efforts: [ACPModelEffort]
+        public init(id: String, name: String, efforts: [ACPModelEffort]) {
+            self.id = id; self.name = name; self.efforts = efforts
+        }
+    }
+
+    private static let effortSuffixes: [(suffix: String, effort: String, label: String)] = [
+        ("-xhigh", "xhigh", "XHigh"),
+        ("-high", "high", "High"),
+        ("-medium", "medium", "Medium"),
+        ("-low", "low", "Low"),
+        ("-none", "none", "None"),
+        ("-max", "max", "Max"),
+    ]
+
+    /// Groups flat ACP `modelId` entries (like `gemini-4-neon-low`, `gemini-4-neon-high`)
+    /// into clean base models with a separate effort list.
+    public static func groupAntigravityModels(_ models: [ACPModel]) -> [ACPModelGroup] {
+        var order: [String] = []
+        var names: [String: String] = [:]
+        var efforts: [String: [ACPModelEffort]] = [:]
+
+        for m in models {
+            if let match = effortSuffixes.first(where: { m.id.lowercased().hasSuffix($0.suffix) }) {
+                let baseId = String(m.id.dropLast(match.suffix.count))
+                let baseName: String = {
+                    if let open = m.name.range(of: " (", options: .backwards), m.name.hasSuffix(")") {
+                        return String(m.name[..<open.lowerBound])
+                    }
+                    return m.name
+                }()
+                if names[baseId] == nil {
+                    order.append(baseId)
+                    names[baseId] = baseName
+                    efforts[baseId] = []
+                }
+                efforts[baseId]?.append(ACPModelEffort(id: m.id, effort: match.effort, label: match.label))
+            } else {
+                if names[m.id] == nil {
+                    order.append(m.id)
+                    names[m.id] = m.name
+                    efforts[m.id] = []
+                }
+            }
+        }
+        return order.map { id in
+            ACPModelGroup(id: id, name: names[id] ?? id, efforts: efforts[id] ?? [])
+        }
+    }
+
+    /// Finds which base model group owns `modelId` (or `"default"`).
+    public static func antigravityGroup(for modelId: String, in groups: [ACPModelGroup]) -> ACPModelGroup? {
+        if modelId.isEmpty || modelId == "default" { return nil }
+        return groups.first { g in g.id == modelId || g.efforts.contains { $0.id == modelId } }
+    }
+
+    /// Parses `session/new` JSON-RPC result from `agy acp` and returns available
+    /// models excluding orchestrator models.
+    public static func parseAntigravityACPModels(from output: String) -> [ACPModel] {
+        for rawLine in output.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty,
+                  let data = line.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let idNum = obj["id"] as? Int, idNum == 2,
+                  let result = obj["result"] as? [String: Any],
+                  let models = result["models"] as? [String: Any],
+                  let list = models["availableModels"] as? [[String: Any]]
+            else { continue }
+            var out: [ACPModel] = []
+            for item in list {
+                guard let modelId = item["modelId"] as? String, !modelId.isEmpty else { continue }
+                let displayName = (item["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let label = (displayName?.isEmpty == false) ? displayName! : modelId
+                if modelId.localizedCaseInsensitiveContains("orchestrator")
+                    || label.localizedCaseInsensitiveContains("orchestrator") {
+                    continue
+                }
+                out.append(ACPModel(id: modelId, name: label))
+            }
+            return out
+        }
+        return []
+    }
+
+    /// Queries the trusted `agy` CLI over ACP stdio (`initialize` + `session/new`)
+    /// to populate the model picker, excluding orchestrator models.
+    public static func fetchAntigravityModels(
+        env: [String: String],
+        home: String,
+        nvmBins: [String] = [],
+        timeout: TimeInterval = 12,
+        isTrusted: (String) -> Bool = { ChatGPTPlan.trustedExecutable($0) }
+    ) -> [ACPModel] {
+        let explicit = AgentCLI.antigravity.explicitVariable.flatMap { env[$0] }
+        guard let exe = find(.antigravity, path: env["PATH"], home: home, explicit: explicit,
+                             nvmBins: nvmBins, isTrusted: isTrusted)
+        else { return [] }
+        let child = ChatGPTPlan.childEnvironment(env, codex: exe, home: home, nvmBins: nvmBins)
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("freefall-agy-models-\(UUID().uuidString)")
+        try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: exe)
+        p.arguments = ["acp", "--stdio", "--sandbox", "--include-default-customizations=false"]
+        p.environment = child
+        p.currentDirectoryURL = tmpDir
+        let stdinPipe = Pipe()
+        let stdoutPipe = Pipe()
+        p.standardInput = stdinPipe
+        p.standardOutput = stdoutPipe
+        p.standardError = FileHandle.nullDevice
+        do { try p.run() } catch { return [] }
+
+        let initReq: [String: Any] = [
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": ["protocolVersion": 1, "clientCapabilities": [String: Any](),
+                       "clientInfo": ["name": "freefall", "version": "0.6.0"]]
+        ]
+        let newReq: [String: Any] = [
+            "jsonrpc": "2.0", "id": 2, "method": "session/new",
+            "params": ["cwd": tmpDir.path, "mcpServers": [Any]()]
+        ]
+        for req in [initReq, newReq] {
+            if let data = try? JSONSerialization.data(withJSONObject: req) {
+                stdinPipe.fileHandleForWriting.write(data)
+                stdinPipe.fileHandleForWriting.write(Data([0x0A]))
+            }
+        }
+
+        let collected = NSLock()
+        var buffer = ""
+        var parsed: [ACPModel] = []
+        let doneSem = DispatchSemaphore(value: 0)
+        let handle = stdoutPipe.fileHandleForReading
+        DispatchQueue.global(qos: .userInitiated).async {
+            while true {
+                let chunk = handle.availableData
+                if chunk.isEmpty { break }
+                let text = String(decoding: chunk, as: UTF8.self)
+                collected.lock()
+                buffer += text
+                let models = parseAntigravityACPModels(from: buffer)
+                collected.unlock()
+                if !models.isEmpty {
+                    parsed = models
+                    doneSem.signal()
+                    break
+                }
+            }
+            doneSem.signal()
+        }
+        _ = doneSem.wait(timeout: .now() + timeout)
+        try? stdinPipe.fileHandleForWriting.close()
+        if p.isRunning { p.terminate() }
+        return parsed
     }
 }
