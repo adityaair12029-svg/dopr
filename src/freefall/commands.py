@@ -36,6 +36,7 @@ written inside it never run.
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field, replace
 from typing import Any, Union
@@ -68,6 +69,7 @@ VERBS = {
     "open",
     "ink",
     "copy",
+    "tool",
 } | INK_VERBS
 VERB_ALIASES = {
     "doubleclick": "double",
@@ -92,7 +94,7 @@ ELEMENT_VERBS = {"el_press", "el_type", "el_focus"}
 # the table it has when the line runs, then sent as `el_press`. Only the
 # planner's parser reads it (`named=True`); it never reaches a client.
 NAMED_VERB = "el_named"
-MUTATING = {"click", "double", "drag", "type", "press", "hold", "scroll", "open", "copy", NAMED_VERB} | ELEMENT_VERBS
+MUTATING = {"click", "double", "drag", "type", "press", "hold", "scroll", "open", "copy", "tool", NAMED_VERB} | ELEMENT_VERBS
 POINTER = {"move", "click", "double", "drag", "scroll", "inspect"}
 # Mouse drawing in one turn, enforced by the brain where lines run (not only
 # said in the prompt): at most this many strokes (a `drag` line, or a `hold
@@ -872,6 +874,28 @@ def _parse_cut(
                 return bad(f"task {sub} needs a numeric ID")
             return Command("task", {"op": sub, "id": int(tid)}, raw, index)
         return bad("task needs add|activate|done")
+
+    if verb == "tool":
+        m = re.match(r'^"([^"\\]*(?:\\.[^"\\]*)*)"(?:\s+(.*))?$', rest.strip())
+        if not m:
+            if _unterminated_quote(rest):
+                return bad("unterminated quoted string")
+            return bad('tool needs a quoted name: tool "name" {json}')
+        name = _unquote(f'"{m.group(1)}"')
+        if not name:
+            return bad("tool name must not be empty")
+        raw_args = (m.group(2) or "").strip()
+        if not raw_args:
+            args_obj: dict[str, Any] = {}
+        else:
+            try:
+                parsed_args = json.loads(raw_args)
+            except json.JSONDecodeError as exc:
+                return bad(f"invalid tool JSON arguments: {exc.msg}")
+            if not isinstance(parsed_args, dict):
+                return bad("tool arguments must be a JSON object")
+            args_obj = parsed_args
+        return Command("tool", {"name": name, "arguments": args_obj}, raw, index)
 
     return None
 
