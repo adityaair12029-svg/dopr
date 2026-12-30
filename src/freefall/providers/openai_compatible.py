@@ -113,7 +113,8 @@ class OpenAICompatibleProvider:
     ) -> AsyncIterator[str]:
         if not self.base_url:
             raise ProviderError(f"no base URL for {self.vendor}")
-        self.timing = StreamTiming()
+        self.timing = StreamTiming(finished=False)
+        finish_reason = None
         async for ev in sse_json(
             f"{self.base_url}/chat/completions",
             headers=self.headers(),
@@ -131,7 +132,10 @@ class OpenAICompatibleProvider:
                 if text:
                     self.timing.mark_token()
                     yield text
-                if choice.get("finish_reason") == "length":
+                reason = choice.get("finish_reason")
+                if reason is not None and finish_reason in (None, "stop"):
+                    finish_reason = reason
+                if reason == "length":
                     self.timing.truncated = True
             usage = ev.get("usage")
             if usage:
@@ -150,6 +154,9 @@ class OpenAICompatibleProvider:
                 if isinstance(cost, (int, float)) and not isinstance(cost, bool) and cost >= 0:
                     self.timing.cost_usd = float(cost)
         self.timing.mark_done()
+        # An explicit stop reason takes precedence over a trailing [DONE].
+        if finish_reason is not None:
+            self.timing.finished = finish_reason == "stop"
 
 
 def is_ollama(vendor: str, base_url: str) -> bool:
