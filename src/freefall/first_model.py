@@ -47,6 +47,7 @@ STATIC_DEFAULTS = (
     ("anthropic", "claude-haiku-5-5"),
     ("gemini", "gemini-3.1-flash-lite"),
     ("deepseek", "deepseek-flash"),
+    ("beatapi", "gpt-6.1-terra"),
 )
 
 # Ollama names that take images. Kept in step with ModelChoice.visionHints.

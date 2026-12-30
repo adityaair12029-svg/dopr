@@ -84,6 +84,59 @@ import Testing
         #expect(v == .valid && sent == 1)
     }
 
+    // MARK: BeatAPI: the key goes only to https://api.beatapi.io.
+
+    @Test func beatapiIsCheckedWithItsUsageEndpoint() async {
+        let r = KeyCheck.request(provider: "BeatAPI", key: " k \n")
+        // /v1/models answers without a key on BeatAPI; /v1/usage requires auth.
+        #expect(r?.url?.absoluteString == "https://api.beatapi.io/v1/usage")
+        #expect(r?.value(forHTTPHeaderField: "Authorization") == "Bearer k")
+        #expect(r?.httpMethod == "GET" && r?.httpBody == nil)
+        #expect(KeyCheck.vendor(provider: "BeatAPI") == "beatapi")
+        func check(_ status: Int?) async -> KeyCheck.Verdict {
+            await KeyCheck.check(provider: "BeatAPI", key: "k") { _ in status }
+        }
+        #expect(await check(200) == .valid)
+        #expect(await check(401) == .refused)
+        #expect(await check(403) == .refused)
+        #expect(await check(429) == .limited)
+        #expect(await check(nil) == .unreachable)
+    }
+
+    @Test func theBeatapiKeyNeverGoesToAnotherHost() async {
+        var sent: [URLRequest] = []
+        for base in ["https://gateway.example/v1", "http://127.0.0.1:4000", "https://api.beatapi.io.evil.example/v1",
+                     "https://api.beatapi.io:8443/v1", "http://api.beatapi.io/v1",
+                     "https://user:pw" + at + "api.beatapi.io/v1", "not a url"] {
+            let v = await KeyCheck.check(provider: "BeatAPI", key: "k", baseURL: base,
+                                         allowCleartext: true) { r in sent.append(r); return 200 }
+            #expect(v == .notVerified, "\(base)")
+            #expect(v.saves)  // setup can finish
+        }
+        #expect(sent.isEmpty)
+        // The official API written out (any path, default port) is still checked at the official endpoint.
+        for base in ["https://api.beatapi.io/v1/", "https://API.beatapi.io:443/v1", "https://api.beatapi.io"] {
+            let v = await KeyCheck.check(provider: "BeatAPI", key: "k", baseURL: base) { r in
+                sent.append(r)
+                return 404
+            }
+            #expect(v == .unreachable, "\(base)")  // not a gateway: a 404 is not "saved, not verified"
+        }
+        #expect(sent.map { $0.url?.absoluteString } == Array(repeating: "https://api.beatapi.io/v1/usage", count: 3))
+    }
+
+    @Test func theBeatapiCheckFollowsNoRedirectAway() throws {
+        let original = try #require(KeyCheck.request(provider: "BeatAPI", key: "k"))
+        func next(_ s: String) -> URLRequest { URLRequest(url: URL(string: s)!) }
+        #expect(!KeyCheck.redirectAllowed(from: original, to: next("https://evil.example/v1/usage")))
+        #expect(!KeyCheck.redirectAllowed(from: original, to: next("http://api.beatapi.io/v1/usage")))
+        #expect(!KeyCheck.redirectAllowed(from: original, to: next("https://api.beatapi.io:8443/v1/usage")))
+        #expect(KeyCheck.redirectAllowed(from: original, to: next("https://api.beatapi.io/v2/usage")))
+        // Other providers keep URLSession's default.
+        let openai = try #require(KeyCheck.request(provider: "OpenAI", key: "k"))
+        #expect(KeyCheck.redirectAllowed(from: openai, to: next("https://elsewhere.example/v1/models")))
+    }
+
     @Test func theBrainsRuleForBaseURLs() {
         #expect(KeyCheck.brainAllows(baseURL: "https://gw.example/v1"))
         #expect(KeyCheck.brainAllows(baseURL: "http://localhost:4000/v1"))

@@ -148,6 +148,7 @@ def no_keys(monkeypatch):
         "DEEPSEEK_API_KEY",
         "CLAUDE_API_KEY",
         "AI_GATEWAY_API_KEY",
+        "BEATAPI_API_KEY",
         "FREEFALL_PROVIDER",
         "FREEFALL_PROVIDER",
     ):
