@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
 from functools import lru_cache
 from pathlib import Path
 
@@ -66,6 +67,39 @@ def test_every_text_gets_the_same_deny_verdicts():
             bad.append((text, flags, got))
     assert not bad, f"{len(bad)} texts changed verdict; {REGENERATE}: {bad[:5]}"
     assert len(fixture()["texts"]) > 5_000
+
+
+def test_decode_repeated_quotes_once_per_reading_and_request(monkeypatch):
+    """Reusing a decoded fragment must neither hide sudo nor retain it across requests."""
+    calls = Counter()
+    decode = g._ansi_c_body
+
+    def count(body, cut):
+        calls[body, cut] += 1
+        return decode(body, cut)
+
+    monkeypatch.setattr(g, "_ansi_c_body", count)
+    text = r"$'\x73'udo ls; " + r"$'\x73' " * 200
+    for request in (1, 2):
+        normalized = g.normalize_for_deny(text)
+        assert g.DENY_TEXT.search(normalized)
+        assert calls == {(r"\x73", True): request, (r"\x73", False): request}
+
+
+# Compare all 82k+ inputs in interleaved groups. This spreads the longest
+# readings across cases and keeps the normal watchdog on each comparison.
+_PREFILTER_GROUPS = 16
+
+
+@pytest.mark.parametrize("group", range(_PREFILTER_GROUPS))
+def test_deny_prefilters_preserve_full_pattern_verdicts(group):
+    full = re.compile(g.DENY_TEXT.pattern, g.DENY_TEXT.flags)
+    for case in fixture()["texts"][group::_PREFILTER_GROUPS]:
+        text = case[0]
+        normalized = case[2] if len(case) > 2 else text
+        assert bool(g.DENY_TEXT.search(normalized)) == bool(full.search(normalized)), text
+        for rx in (g.WINDOWS_DENY_TEXT, g.WINDOWS_DENY_TEXT_ANYWHERE):
+            assert g._windows_match(rx, text) == bool(rx.search(text)), text
 
 
 def test_the_windows_prefilters_never_skip_a_match():

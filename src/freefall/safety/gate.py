@@ -74,6 +74,7 @@ import re
 import time
 import unicodedata
 from dataclasses import dataclass, replace
+from functools import cache
 from typing import Awaitable, Callable, Iterable, Sequence
 
 from ..commands import (
@@ -253,11 +254,9 @@ _BETWEEN = (
     rf"|{_PAREN_OPEN}(?:(?!{_NEXT_PAREN_SUBST})[^)])*+\)"
     r"|`[^`]*+`)*?"
 )
-_REMOTE_SCRIPT = (
-    rf"{_FETCH}(?:(?!{_FETCH})[^\r\n])*?(?:{_PIPE}|>\()\s*+{_TARGET}"
-    rf"|{_FETCH}\s++[^|\s](?:(?!{_FETCH})[^\r\n])*?(?:{_PIPE}|>\()\s*+{_INTERP_TARGET}"
-    rf"|{_INTERP_RUNS}"
-)
+_PIPE_SHELL = rf"{_FETCH}(?:(?!{_FETCH})[^\r\n])*?(?:{_PIPE}|>\()\s*+{_TARGET}"
+_PIPE_INTERP = rf"{_FETCH}\s++[^|\s](?:(?!{_FETCH})[^\r\n])*?(?:{_PIPE}|>\()\s*+{_INTERP_TARGET}"
+_REMOTE_SCRIPT = rf"{_PIPE_SHELL}|{_PIPE_INTERP}|{_INTERP_RUNS}"
 # rm as a command (also /bin/rm, after ; & | ( or a backtick), after options
 # without r (`rm -f -r`, `rm -v --recursive`), deleting recursively or every
 # file of a folder (`rm *`, `rm ./*`, `rm ~/*`). On a Windows brain
@@ -330,12 +329,64 @@ _SSH_KEY = (
     r"^(?=[^\r\n]*\.ssh/(?:id_[a-z0-9_]++(?!\.pub)|[\w.-]*_key(?![\w.-])|identity(?![\w.-])|\*))"
     r"(?=[^\r\n]*(?:\b(?:nc|ncat|netcat|socat|telnet|curl|wget)\b|/dev/(?:tcp|udp)/))[^\r\n]"
 )
-DENY_TEXT = re.compile(
+_DENY_PATTERN = re.compile(
     r"(rm\s+-[a-z]*r[a-z]*f|rm\s+-[a-z]*f[a-z]*r|\bsudo\b|\bmkfs\b|\bdd\s+if=|:\(\)\s*\{|"
     rf"{_RM_RECURSIVE_OR_ALL}|{_REMOTE_SCRIPT}|\bdiskutil\s+erase|csrutil\s+disable|"
     rf"{_POWER}|{_RECURSIVE_ROOT}|{_FIND_DELETE}|{_DD_DEVICE}|{_DECODE_RUNS}|{_RUNS_FETCH_OUTPUT}|{_SSH_KEY})",
     re.I | re.M,
 )
+
+
+# Outside the two fetch arms, every alternative requires one of these
+# literals. Keep this in sync with deny_re in the Rust gate. The parity
+# generator reads the complete expression via DENY_TEXT.pattern.
+_ASCII_ALIASES = str.maketrans("İıſK", "iisk")
+
+
+def _literal_text(text: str) -> str:
+    # Python re.I on ASCII letters also matches these four code points.
+    return (text if text.isascii() else text.translate(_ASCII_ALIASES)).lower()
+
+
+_DENY_WORDS = (
+    "rm sudo mkfs dd :() diskutil csrutil shutdown reboot halt poweroff systemctl init "
+    "chmod chown chgrp find base64 xxd openssl uudecode .ssh/"
+).split()
+# A remote script needs a shell, a glob, source, a dot, eval, or an
+# interpreter. Shell names start after a pipe, wrapper, path separator or
+# word boundary. An interpreter reads stdin (_STDIN_INTERP) or is followed
+# by whitespace or redirection (_INTERP_RUNS). The direct command-output
+# arm needs none of these, so it must still run independently.
+_FETCH_TARGET = re.compile(
+    rf"\b{_SHELL}|shell|[.*?\[]|source|eval|{_STDIN_INTERP}|(?:{_INTERP}|{_PS})(?=[\s<])", re.I | re.M
+)
+_DIRECT_FETCH = re.compile(rf"({_RUNS_FETCH_OUTPUT})", re.I | re.M)
+_PIPE_PATTERN = re.compile(rf"({_PIPE_SHELL}|{_PIPE_INTERP})", re.I | re.M)
+# A shell substitution can run a fetch as well as a decoder.
+_FETCH_PATTERN = re.compile(rf"({_REMOTE_SCRIPT}|{_DECODE_RUNS}|{_RUNS_FETCH_OUTPUT})", re.I | re.M)
+
+
+class _DenyPattern:
+    pattern = _DENY_PATTERN.pattern
+    flags = _DENY_PATTERN.flags
+
+    @staticmethod
+    def search(text: str) -> re.Match[str] | None:
+        lower = _literal_text(text)
+        if any(word in lower for word in _DENY_WORDS):
+            return _DENY_PATTERN.search(text)
+        if "curl" not in lower and "wget" not in lower:
+            return None
+        if not _FETCH_TARGET.search(text):
+            return _DIRECT_FETCH.search(text) if "$(" in text else None
+        # Without a substitution opener only the two pipeline arms
+        # remain. Both begin at a fetch word.
+        if not any(op in text for op in ("$(", "<(", "=(", "`")):
+            return _PIPE_PATTERN.search(text)
+        return _FETCH_PATTERN.search(text)
+
+
+DENY_TEXT = _DenyPattern()
 # Match command positions (including shell wrappers and pipelines) instead
 # of blocking ordinary prose such as "please format the report". The path
 # before the command is anything up to its last \ or /, except whitespace,
@@ -355,11 +406,12 @@ DENY_TEXT = re.compile(
 # `IEX(New-Object Net.WebClient).DownloadString(x)`) or follow an assignment
 # (`$x = iex (irm x)`), and a script block made from text runs it
 # (`& ([scriptblock]::Create((irm x)))`).
-_WIN_COMMANDS = (
-    r"(?:del|erase|rd|rmdir|deltree|diskpart|shutdown|taskkill|bcdedit|cipher|remove-item|ri|rm|clear-disk|"
+_WIN_VERBS = (
+    r"del|erase|rd|rmdir|deltree|diskpart|shutdown|taskkill|bcdedit|cipher|remove-item|ri|rm|clear-disk|"
     r"initialize-disk|format-volume|remove-partition|remove-volume|stop-computer|restart-computer|stop-process|"
-    r"invoke-expression|iex|format|sc|reg|vssadmin|wmic)(?:\.exe|\.com)?\b"
+    r"invoke-expression|iex|format|sc|reg|vssadmin|wmic"
 )
+_WIN_COMMANDS = rf"(?:{_WIN_VERBS})(?:\.exe|\.com)?\b"
 # PowerShell reads a switch after -, / or a dash look-alike (en dash, em
 # dash, horizontal bar). Some of its switches take a value
 # (`-ExecutionPolicy Bypass`, `-w hidden`, `-Verb RunAs`); only those take
@@ -551,12 +603,34 @@ WINDOWS_ASK_TEXT = re.compile(
 DEFENDER_REASON = "changes Microsoft Defender's protection"
 
 
+# The two text checks also cover script blocks, downloads, encoded
+# PowerShell and Defender. Check each reading *after* removing escapes.
+_WIN_TEXT_WORDS = _WIN_VERBS.split("|") + [
+    "scriptblock",
+    "certutil",
+    "bitsadmin",
+    "mshta",
+    "mppreference",
+]
+
+
+_PS_SWITCH = re.compile(rf"""{_PS_DASH}['"]?e""")
+
+
+def _windows_match(rx: re.Pattern, text: str) -> bool:
+    if rx is WINDOWS_DENY_TEXT or rx is WINDOWS_DENY_TEXT_ANYWHERE:
+        lower = _literal_text(text)
+        if not any(word in lower for word in _WIN_TEXT_WORDS) and not _PS_SWITCH.search(lower):
+            return False
+    return bool(rx.search(text))
+
+
 def _windows_search(rx: re.Pattern, text: str) -> bool:
     """rx on the raw text and again without cmd.exe's ^ escapes; then the
     same without invisible marks (_INVISIBLE_MARKS), which can sit inside a
     word: "c\u00adall start diskpart" reads as call start diskpart."""
     for t in (text, _MARKS.sub("", text)) if _MARKS.search(text) else (text,):
-        if rx.search(t) or ("^" in t and rx.search(_CARET.sub("", _CMD_QUOTE_CARET.sub(r"\1", t)))):
+        if _windows_match(rx, t) or ("^" in t and _windows_match(rx, _CARET.sub("", _CMD_QUOTE_CARET.sub(r"\1", t)))):
             return True
     return False
 
@@ -847,6 +921,9 @@ def windows_deny_texts(text: str) -> tuple[str, ...]:
     equal to an earlier one gives the same answer, so it is not read again:
     at the type cap that halves the time on text with nothing to undo)."""
     normalized = normalize_windows_for_deny(text)
+    # Only variable removal and concatenated strings differ with expand.
+    if "%" not in text and "!" not in text and "+" not in text:
+        return (text,) if normalized == text else (text, normalized)
     expanded = normalize_windows_for_deny(text, expand=True)
     return tuple(dict.fromkeys((text, normalized, expanded)))
 
@@ -889,7 +966,7 @@ def windows_deny(text: str) -> bool:
     if any(ch in text for ch in "^`'\""):
         caret = _windows_caret_reading(text)
         read = (text, _CARET.sub("", _CMD_QUOTE_CARET.sub(r"\1", text)))
-        if caret not in read and WINDOWS_DENY_TEXT.search(caret):
+        if caret not in read and _windows_match(WINDOWS_DENY_TEXT, caret):
             return True
     return any(
         WIN_COMMAND_WORD.search(t)
@@ -1151,6 +1228,8 @@ def _ansi_c_body(body: str, cut: bool) -> str:
     """What bash puts in the word for the body of a $'...': escapes decoded
     and, with cut, nothing from a NUL on (su$'\\0 x'do ls runs sudo ls);
     without cut a NUL reads as "_"."""
+    if "\\" not in body and "\0" not in body:
+        return body
     out: list[str] = []
     i = 0
     while i < len(body):
@@ -1298,7 +1377,7 @@ def _arithmetic(pairs: dict[int, int], i: int, limit: int) -> bool:
     return inner is not None and pairs.get(i) == inner + 1 and inner + 1 < limit
 
 
-def _bash_reading(text: str, cut: bool, legacy: bool = False) -> str:
+def _bash_reading(text: str, cut: bool, legacy: bool = False, decode: Callable[[str, bool], str] = _ansi_c_body) -> str:
     r"""ansi_c_strings with quotes: $'...' decoded only where bash decodes
     it. A stack of contexts keeps it linear (no recursion): a command (the
     text, $(...) or `...`), arithmetic ($((...)), ((...))), "...", ${...}
@@ -1388,7 +1467,7 @@ def _bash_reading(text: str, cut: bool, legacy: bool = False) -> str:
                     out.append(text[i:limit])
                     i = limit
                     continue
-                out.append(_ansi_c_body(text[i + 2 : j], cut))
+                out.append(decode(text[i + 2 : j], cut))
                 i = j + 1
                 continue
             if nxt == '"' and kind in ("cmd", "par"):
@@ -1510,7 +1589,13 @@ def _bash_reading(text: str, cut: bool, legacy: bool = False) -> str:
     return "".join(out)
 
 
-def ansi_c_strings(text: str, quotes: bool = True, cut: bool = True, legacy: bool = False) -> str:
+def ansi_c_strings(
+    text: str,
+    quotes: bool = True,
+    cut: bool = True,
+    legacy: bool = False,
+    decode: Callable[[str, bool], str] = _ansi_c_body,
+) -> str:
     r"""Every $'...' replaced with what bash puts in the word (_ansi_c_body),
     and $"..." read like "..." ($"sh" runs sh). Characters typed as they are
     stay as they are; a $' with no closing quote leaves the rest as written.
@@ -1524,7 +1609,7 @@ def ansi_c_strings(text: str, quotes: bool = True, cut: bool = True, legacy: boo
     With legacy, case, esac and $(( are read as #340 read them
     (_bash_reading). Linear: every character is read once."""
     if quotes:
-        return _bash_reading(text, cut, legacy)
+        return _bash_reading(text, cut, legacy, decode)
     out: list[str] = []
     i, n = 0, len(text)
     while i < n:
@@ -1543,7 +1628,7 @@ def ansi_c_strings(text: str, quotes: bool = True, cut: bool = True, legacy: boo
         if j >= n:
             out.append(text[i:])
             break
-        out.append(_ansi_c_body(text[i + 2 : j], cut))
+        out.append(decode(text[i + 2 : j], cut))
         i = j + 1
     return "".join(out)
 
@@ -1764,8 +1849,16 @@ def substitution_reading(text: str) -> str:
         return text
     text = _EMPTY_PARAMS.sub("", text)
     text = _LITERAL_OUTPUT.sub(_literal_output, text)
-    text = _expand_variables(text)
-    return _flatten_substitutions(_drop_empty_substitutions(text))
+    if "=" in text:
+        text = _expand_variables(text)
+    # A dollar alone cannot open a substitution. Empty groups need a
+    # closer; flattening still applies to an unclosed group.
+    if "`" not in text and not any(op in text for op in ("$(", "<(", "=(")):
+        return text
+    if "`" in text or ")" in text:
+        text = _drop_empty_substitutions(text)
+    # Flattening a backtick group only replaces parentheses.
+    return _flatten_substitutions(text) if "(" in text or ")" in text else text
 
 
 def normalize_for_deny(text: str) -> str:
@@ -1794,11 +1887,16 @@ def normalize_for_deny(text: str) -> str:
         # _ansi_c_body. Otherwise cutting and keeping give identical text
         # in every quoting mode, even inside nested substitutions.
         cuts = (True, False) if "\\" in out or "\0" in out else (True,)
+        legacy_syntax = any(token in out for token in ("(", ")", "case", "esac", "function"))
+        # Share decoded bodies only within this normalization. Retaining
+        # a cache across actions would keep user input alive.
+        decode = cache(_ansi_c_body)
         readings = dict.fromkeys(
             [ansi_c_strings_v1(out)]
             + [
-                ansi_c_strings(out, q, c, legacy)
+                ansi_c_strings(out, q, c, legacy, decode)
                 for q, legacy in ((True, False), (True, True), (False, False))
+                if not legacy or legacy_syntax
                 for c in cuts
             ]
         )
@@ -1812,7 +1910,7 @@ def normalize_for_deny(text: str) -> str:
     # substitution rule scans from each $( to the end of the joined text;
     # these hold few open groups, so `sh$(` repeated to the type cap is
     # about as slow as without them.
-    extra = dict.fromkeys(_unquoted(substitution_reading(r)) for r in readings)
+    extra = dict.fromkeys(_unquoted(sub) for r in readings if (sub := substitution_reading(r)) != r)
     return READINGS_SEP.join([r for r in extra if r not in done] + done)
 
 

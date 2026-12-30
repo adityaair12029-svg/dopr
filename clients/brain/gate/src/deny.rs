@@ -41,8 +41,25 @@ fn build(pattern: &str) -> Fancy {
         .expect("deny pattern compiles")
 }
 
-fn deny_re() -> &'static Fancy {
-    static RE: OnceLock<Fancy> = OnceLock::new();
+// Every alternative needs a command name, the fork bomb or a private key
+// path. Scan once before trying the substitution arms at each open group.
+// Translate even this literal filter so e.g. dotless i folds as in Python.
+struct DenyPattern {
+    required: Regex,
+    pattern: Fancy,
+}
+
+impl DenyPattern {
+    fn is_match(&self, text: &str) -> Result<bool, fancy_regex::Error> {
+        if !self.required.is_match(text) {
+            return Ok(false);
+        }
+        self.pattern.is_match(text)
+    }
+}
+
+fn deny_re() -> &'static DenyPattern {
+    static RE: OnceLock<DenyPattern> = OnceLock::new();
     RE.get_or_init(|| {
         let flags = Flags {
             ignore_case: true,
@@ -50,7 +67,14 @@ fn deny_re() -> &'static Fancy {
             verbose: false,
             dotall: false,
         };
-        build(&translate(pypatterns::DENY_TEXT, flags))
+        let required = concat!(
+            r"rm|sudo|mkfs|dd|:\(\)|curl|wget|diskutil|csrutil|shutdown|reboot|halt|poweroff|systemctl|init|",
+            r"chmod|chown|chgrp|find|base64|xxd|openssl|uudecode|\.ssh/",
+        );
+        DenyPattern {
+            required: Regex::new(&translate(required, flags)).expect("deny literal filter compiles"),
+            pattern: build(&translate(pypatterns::DENY_TEXT, flags)),
+        }
     })
 }
 
