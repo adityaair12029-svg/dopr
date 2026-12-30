@@ -21,6 +21,7 @@ extension AppState {
             defaults.set(provider, forKey: "providerBeforeChatGPT")
             defaults.set(model, forKey: "modelBeforeChatGPT")
             selectProvider(ChatGPTPlan.providerName)
+            liveProvider = "chatgpt-live:default"
         } else {
             // Never back to the Demo model: the user already chose a real one.
             let before = defaults.string(forKey: "providerBeforeChatGPT")

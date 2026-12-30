@@ -650,17 +650,23 @@ class LiveAgent:
         return self.epoch
 
     async def start(self) -> None:
+        # A voice-only backend (ChatGPT Live) sees no screen and can only
+        # delegate: it gets the task tool and no frames.
+        delegates_only = getattr(self.backend, "delegates_only", False) is True
+        tools = [t for t in TOOLS if t.name == "task"] if delegates_only else TOOLS
         prompt = LIVE_PROMPT
         if self.speak and self.backend.name.startswith("openai-realtime:"):
             prompt = prompt.replace(_DEFAULT_TURN, _SPOKEN_TURN)
-        await self.backend.connect(prompt, TOOLS)
+        await self.backend.connect(prompt, tools)
         self.metrics.started_t = self.s.clock.now()
         self.last_activity_t = self.metrics.started_t
-        self.loops = [
-            asyncio.create_task(self._events()),
-            asyncio.create_task(self._frames()),
-            asyncio.create_task(self._audio()),
-        ]
+        self.loops = [asyncio.create_task(self._events())]
+        # A transport that owns the microphone and speaker (the WebKit helper)
+        # must not also receive client microphone PCM through the usual path.
+        if getattr(self.backend, "owns_client_audio", False) is not True:
+            self.loops.append(asyncio.create_task(self._audio()))
+        if not delegates_only:
+            self.loops.append(asyncio.create_task(self._frames()))
 
     async def close(self) -> None:
         self.closed = True
@@ -703,7 +709,7 @@ class LiveAgent:
 
     def feed_audio(self, pcm: bytes) -> None:
         """Client mic PCM16 24 kHz. Never blocks the receive loop."""
-        if not pcm:
+        if not pcm or getattr(self.backend, "owns_client_audio", False) is True:
             return
         try:
             self.audio_q.put_nowait(pcm)
@@ -1042,9 +1048,11 @@ class LiveAgent:
             if self.heard_stop:
                 return
             self.agent_text += ev.text
+            if getattr(self.backend, "owns_client_audio", False) is True:
+                self._reply_played = True  # the transport played it: no audio_out comes
             await s.emit("live.transcript", role="agent", text=self.agent_text[-400:], final=False)
         elif ev.kind == "audio_out":
-            if self.speak and not self.heard_stop:
+            if self.speak and not self.heard_stop and getattr(self.backend, "owns_client_audio", False) is not True:
                 now = s.clock.now()
                 self.playing_until = max(now, self.playing_until) + len(ev.audio) / 2 / OUT_RATE
                 self._reply_played = True
