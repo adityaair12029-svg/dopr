@@ -86,6 +86,10 @@ import Testing
         #expect(Disclosure.recipients(provider: "OpenRouter", liveProvider: "gemini-live:gemini-4-live", openAIKey: true)
             == ["OpenRouter", "Google", "OpenAI"])
         #expect(Disclosure.recipients(provider: "Anthropic", liveProvider: nil, openAIKey: false) == ["Anthropic"])
+        #expect(Disclosure.recipients(provider: "Antigravity", model: "default", liveProvider: nil, openAIKey: false) == ["Google"])
+        #expect(Disclosure.company(vendor: "agy") == "Google")
+        #expect(Disclosure.company(vendor: "antigravity") == "Google")
+        #expect(Disclosure.recipient(spec: "agy:default") == "Google")
         #expect(Disclosure.recipients(provider: "DeepSeek", model: "deepseek-flash", liveProvider: nil, openAIKey: false) == ["DeepSeek"])
         // Local and Demo models keep frames on the Mac.
         #expect(Disclosure.recipients(provider: "Local", liveProvider: nil, openAIKey: false).isEmpty)

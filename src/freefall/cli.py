@@ -134,6 +134,8 @@ def _key_vendor(spec: str) -> str | None:
         "whisper-local",
         "chatgpt",
         "codex",
+        "agy",
+        "antigravity",
         "parakeet",
         "canary",
         "whisper",
@@ -504,6 +506,7 @@ APP_PROVIDERS = {
     "vercel": "vercel",
     "vercel ai gateway": "vercel",
     "local": "ollama",
+    "antigravity": "agy",
     "demo": "fake",
 }
 # Set by Freefall.app on the brain it starts: the key env var names it supplied
@@ -1045,12 +1048,15 @@ def cmd_doctor(args) -> int:
     plan_line, plan_fix = chatgpt_plan_check(cfg)
     print_report(f"ChatGPT plan: {plan_line}", rest="  ")
     print_report(f"Agent CLIs signed in on {THIS_COMPUTER} (their own status command only):")
-    for line in agent_accounts_check():
+    account_lines = agent_accounts_check()
+    for line in account_lines:
         print_report(line, first="  ", rest="    ")
     keys = {v for v in KEY_ENV_FOR if cfg.api_key(v)}
     up = _local_up(local)
     if "signed in with ChatGPT" in plan_line:
         up.add("chatgpt")  # the user's ChatGPT plan is a usable model with no key
+    if any(line.startswith("Antigravity (agy): signed in") for line in account_lines):
+        up.add("agy")  # the user's Antigravity plan is a usable model with no key
     fixes = app_fixes + doctor_fixes(perms, keys, up, cfg, _host_app(), selection, app_installed=has_app)
     if has_app:
         # Not fixes: turning these on helps only `freefall run` in this terminal, never Freefall.app.

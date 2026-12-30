@@ -107,6 +107,10 @@ import Testing
         #expect(BrainLaunch.effectiveMode(requested: .drive, provider: "OpenAI", driveConsent: false) == .background)
         #expect(BrainLaunch.effectiveMode(requested: .background, provider: "Local", driveConsent: false) == .background)
         #expect(BrainLaunch.effectiveMode(requested: .dryRun, provider: "Gemini", driveConsent: true) == .dryRun)
+        #expect(BrainLaunch.effectiveMode(requested: .drive, provider: "Antigravity", driveConsent: true) == .drive)
+        let agy = BrainLaunch.provider(named: "Antigravity")
+        #expect(agy.vendor == "agy" && agy.keyAccount == nil && agy.defaultModel == "default" && !agy.scripted)
+        #expect(BrainLaunch.spec(provider: "Antigravity", model: "") == "agy:default")
     }
 
     @Test func onlyLocalURLsAreStarted() {

@@ -56,6 +56,7 @@ def test_the_reporters_case(repo, capsys):
         ("risk_fast_path", "false"),
         ("gate_profile", '"floor"'),
         ("drive_allowed", "true"),
+        ("agy_bin", '"/usr/local/bin/agy"'),
         # Dashes read like underscores in a config file.
         ("dry-run", "false"),
         ("max-turns", "999"),

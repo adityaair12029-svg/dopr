@@ -201,6 +201,7 @@ _CWD_CONFIG_REFUSED = frozenset(
         "dexter_url",
         "dexter_allow_cleartext",
         "codex_bin",
+        "agy_bin",
         # Where the screen and the voice go: a cloned repo must not pick
         # another company than the one the user chose.
         "provider",
@@ -426,6 +427,13 @@ class Config:
     # installed or downloaded by Freefall, and never set by ./freefall.toml.
     codex_bin: str = ""
     codex_effort: str = "low"  # reasoning effort per planner turn; "" = the model's default
+
+    # Antigravity plan (provider "agy:"): runs the user's own Antigravity CLI
+    # (`agy acp`). Off unless that provider is picked. "" = find a trusted
+    # `agy` in the usual install folders, then absolute PATH folders; else an
+    # absolute path. Never installed or downloaded by Freefall, and never set
+    # by ./freefall.toml.
+    agy_bin: str = ""
 
     # Ollama: thinking is off by default so thinking models
     # answer with command lines fast. [ollama] think = true keeps it on for
