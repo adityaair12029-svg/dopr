@@ -8,7 +8,7 @@ returns the surviving target with its evidence.
 
 from __future__ import annotations
 
-from typing import Any, Sequence
+from typing import Sequence
 
 from .act.mapping import Mapping
 from .kernel import (
