@@ -52,6 +52,7 @@ def test_local_servers_sends_bearer_auth_when_ollama_api_key_is_set(monkeypatch)
     # public #1276, #1283: Ollama's key goes to Ollama's address only.
     token = "-".join(["synthetic", "ollama", "doctor"])
     monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
+    monkeypatch.setenv("OPENAI_COMPATIBLE_API_KEY", token)
     seen_headers: dict[int, str | None] = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -68,6 +69,15 @@ def test_local_servers_sends_bearer_auth_when_ollama_api_key_is_set(monkeypatch)
     assert seen_headers[11434] is None
     assert status_no_key["ollama"] == f"HTTP 401 ({cfg.base_url('ollama')})"
 
+    # A gateway using the generic key needs an explicit Ollama alias.
+    aliased = Config()
+    aliased.set_key_env("ollama", "OPENAI_COMPATIBLE_API_KEY")
+    seen_headers.clear()
+    status_alias = dict(asyncio.run(_local_servers(aliased, transport=httpx.MockTransport(handler))))
+    assert seen_headers == {11434: f"Bearer {token}", 1234: None, 8000: None}
+    assert status_alias["ollama"] == f"reachable at {aliased.base_url('ollama')} (1 models)"
+
+    monkeypatch.delenv("OPENAI_COMPATIBLE_API_KEY")
     monkeypatch.setenv("OLLAMA_API_KEY", token)
     seen_headers.clear()
     status_with_key = dict(asyncio.run(_local_servers(cfg, transport=httpx.MockTransport(handler))))
