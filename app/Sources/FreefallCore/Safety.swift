@@ -213,7 +213,7 @@ public struct FrameHistory: Sendable {
         public var ts: Double
         public var changedRect: [Int]?
         /// The separate areas that changed, when the capturer knows them.
-        /// `changedRect` is the box around them, and `isStale` uses only that box.
+        /// `changedRect` is only the box around them.
         public var changedRects: [[Int]]?
     }
 
@@ -233,9 +233,22 @@ public struct FrameHistory: Sendable {
 
     public var latest: Entry? { entries.last }
 
+    /// How far from its own row and column a target still counts as touched by
+    /// a listed area, in frame pixels.
+    static let bandMargin = 16
+
+    /// Whether the separate areas account for the whole box around them.
+    static func cover(_ rects: [[Int]], _ box: [Int]) -> Bool {
+        guard !rects.isEmpty, rects.allSatisfy({ $0.count == 4 && $0[2] > 0 && $0[3] > 0 }) else { return false }
+        let x = rects.map { $0[0] }.min()!, y = rects.map { $0[1] }.min()!
+        return box == [x, y, rects.map { $0[0] + $0[2] }.max()! - x, rects.map { $0[1] + $0[3] }.max()! - y]
+    }
+
     /// True when the command written against `seq` should be dropped. `point`
-    /// is the command's target in frame pixels; when given, only changes that
-    /// touch a small box around it count.
+    /// is the command's target in frame pixels. Only a frame whose changes come
+    /// within `radius` of the target, taken as one box, can make it stale. It
+    /// does when a changed area is within `radius` of the target itself, or in
+    /// the target's own row or column.
     public func isStale(seq: UInt32?, now: Double, point: (x: Int, y: Int)? = nil, radius: Int = 48) -> Bool {
         guard let seq, let base = entries.first(where: { $0.seq == seq }) else { return false }
         guard (now - base.ts) * 1000 > staleMs else { return false }
@@ -246,10 +259,17 @@ public struct FrameHistory: Sendable {
             guard let r = e.changedRect else { return true }  // unknown region: assume it changed
             if r.isEmpty { continue }  // heartbeat: nothing changed since the previous frame
             guard r.count == 4 else { return true }
-            // The box around everything that changed decides, even when the
-            // separate areas inside it are far from the target.
-            let hit = p.x + radius >= r[0] && p.x - radius <= r[0] + r[2] && p.y + radius >= r[1] && p.y - radius <= r[1] + r[3]
-            if hit { return true }
+            guard p.x + radius >= r[0], p.x - radius <= r[0] + r[2],
+                  p.y + radius >= r[1], p.y - radius <= r[1] + r[3] else { continue }
+
+            // Row and column, not only the point: a list can scroll under
+            // identical checkboxes, which leaves the target's own pixels as
+            // they were. Without areas that add up to the box, the box decides.
+            guard let rects = e.changedRects, Self.cover(rects, r) else { return true }
+            for c in rects {
+                let dx = max(c[0] - p.x, p.x - c[0] - c[2], 0), dy = max(c[1] - p.y, p.y - c[1] - c[3], 0)
+                if min(dx, dy) <= Self.bandMargin || max(dx, dy) <= radius { return true }
+            }
         }
         return false
     }

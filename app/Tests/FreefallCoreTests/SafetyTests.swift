@@ -164,15 +164,78 @@ import Testing
         }
     }
 
-    @Test func farApartChangesStillMakeTheSpaceBetweenThemStale() {
-        // The box around every change decides; separate areas never loosen it.
+    @Test func farApartChangesDoNotMakeTheSpaceBetweenThemStale() {
+        // Only the target, its row or its column makes it stale (#3212).
         var h = FrameHistory(staleMs: 1500)
         h.record(seq: 1, ts: 0.0, changedRect: nil)
         h.record(seq: 2, ts: 1.0, changedRect: [0, 0, 1280, 800], changedRects: [[0, 0, 40, 40], [1240, 760, 40, 40]])
-        #expect(h.isStale(seq: 1, now: 2.0, point: (640, 400)))
+        #expect(!h.isStale(seq: 1, now: 2.0, point: (640, 400)))
         #expect(h.isStale(seq: 1, now: 2.0, point: (60, 60)))
         #expect(h.isStale(seq: 1, now: 2.0, point: (1220, 740)))
         #expect(h.isStale(seq: 1, now: 2.0))
+    }
+
+    /// A click planned on frame 1, then one frame in which `areas` changed.
+    /// `box` is the box around them unless given.
+    func stale(_ point: (x: Int, y: Int), _ areas: [[Int]], box: [Int]? = nil) -> Bool {
+        let x = areas.map { $0[0] }.min()!, y = areas.map { $0[1] }.min()!
+        let around = [x, y, areas.map { $0[0] + $0[2] }.max()! - x, areas.map { $0[1] + $0[3] }.max()! - y]
+        var h = FrameHistory()
+        h.record(seq: 1, ts: 0, changedRect: nil)
+        h.record(seq: 2, ts: 1, changedRect: box ?? around, changedRects: areas)
+        return h.isStale(seq: 1, now: 9, point: point)
+    }
+
+    static let farClock = [1180, 700, 40, 12]
+
+    /// The cases from the review of #2890. Main refuses all of them.
+    @Test func changesBesideTheTargetOrItsRowAndColumnMakeItStale() {
+        #expect(stale((100, 100), [[115, 115, 10, 10]]))
+        #expect(stale((100, 100), [[115, 115, 9, 9]]))
+        #expect(stale((100, 100), [[140, 140, 5, 5]]))
+        #expect(stale((100, 100), [[140, 140, 5, 5], Self.farClock]))
+        let corners = [[0, 0, 40, 40], [1240, 760, 40, 40]]
+        #expect(!stale((640, 400), corners))
+        for change in [[940, 413, 160, 12], [940, 416, 160, 12], [940, 376, 160, 12], [652, 100, 12, 20]] {
+            #expect(stale((640, 400), corners + [change]), "\(change)")
+        }
+    }
+
+    @Test func areasThatDoNotFillTheBoxLeaveTheDecisionToTheBox() {
+        #expect(stale((640, 400), [[0, 0, 40, 40], [1240, 0, 40, 40]], box: [0, 0, 1280, 800]))
+        #expect(stale((640, 400), [[600, 360, 5, 5]], box: [600, 360, 80, 80]))
+    }
+
+    /// Known limit, as on main. Frame pixels from the report in #3212: Gmail's
+    /// dark theme blinks a 5x7 light 16 px left of and 15 px above Compose.
+    @Test func aBlinkingLightBesideTheTargetStillMakesItStale() {
+        #expect(stale((126, 95), [[105, 73, 5, 7]]))
+        #expect(stale((126, 95), [[105, 73, 5, 7], Self.farClock]))
+    }
+
+    /// The Gmail case from the review: the avatar and the Inbox count
+    /// change, and the click is on Compose or on the message body. The review
+    /// gave no coordinates; these are examples.
+    @Test func theAvatarAndTheInboxCountDoNotMakeOtherTargetsStale() {
+        let avatar = [1230, 40, 30, 30], count = [200, 430, 20, 12]
+        #expect(!stale((126, 95), [avatar, count]))
+        #expect(!stale((1170, 410), [avatar, count]))
+        #expect(stale((1240, 410), [avatar, count]))  // under the avatar
+        #expect(stale((1170, 436), [avatar, count]))  // level with the count
+    }
+
+    @Test func aChangedControlOrAScrolledRowMakesTheTargetStale() {
+        #expect(stale((300, 400), [[292, 392, 16, 16], Self.farClock]))  // the checkbox itself
+        #expect(stale((300, 400), [[330, 394, 200, 12], Self.farClock]))  // its label, after the list moved
+        #expect(stale((300, 400), [[200, 380, 600, 40], Self.farClock]))  // the whole row
+    }
+
+    /// Known limit: cards reflow, the switch at the bottom right looks the
+    /// same, and only the title and text at the top left changed.
+    @Test func aLabelFarFromItsControlIsNotCheckedForTheClick() {
+        let cards = [[416, 316, 70, 14], [416, 340, 180, 12], [416, 516, 70, 14], [840, 316, 70, 14]]
+        #expect(!stale((770, 436), cards))
+        #expect(stale((770, 346), cards))  // a switch level with its label
     }
 
     @Test func withoutSeparateRectsTheBoundingBoxStillDecides() {

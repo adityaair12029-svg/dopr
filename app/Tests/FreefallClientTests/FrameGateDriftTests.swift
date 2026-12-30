@@ -66,8 +66,8 @@ struct FrameGateDriftTests {
             history.record(seq: f.seq, ts: Double(i), changedRect: f.changedRect, changedRects: f.changedRects)
         }
         #expect(history.isStale(seq: frames[0].seq, now: 3, point: (80, 60)))
-        // The box around the two corner changes covers the center too.
-        #expect(history.isStale(seq: frames[1].seq, now: 3, point: (80, 60)))
+        // The box around the corner changes covers the center, which did not change.
+        #expect(!history.isStale(seq: frames[1].seq, now: 3, point: (80, 60)))
     }
 
     @Test func movingAFieldWithoutChangingItsCountInvalidatesTheOldFrameOnce() throws {
@@ -192,6 +192,8 @@ struct FrameGateDriftTests {
         #expect(history.isStale(seq: 2, now: 3, point: (640, 400)))
         // Outside the box around both changes, the target is still current.
         #expect(!history.isStale(seq: 2, now: 3, point: (1000, 600)))
+        // So is one inside it, clear of both rows and columns.
+        #expect(!history.isStale(seq: 2, now: 3, point: (320, 200)))
     }
 
     @Test func scatteredChangesFallBackAndResetForTheNextFrame() {
