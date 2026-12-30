@@ -64,6 +64,7 @@ from ..commands import (
     element_describe,
     element_role,
     element_text,
+    is_ocr,
     parse_line,
     quote,
 )
@@ -4596,12 +4597,16 @@ class Brain:
         self._stale_hint_els.clear()
 
     def _hit(self, x: int, y: int) -> dict | None:
-        """The smallest element of this turn's table under a point, or None."""
+        """The smallest element of this turn's table under a point, or None.
+        Real accessibility elements win over recognized-text rows: a text box
+        read inside a button is smaller and must not hide the button's role,
+        name or dialog from the safety gate."""
         return self._hit_in(self.table, x, y)
 
     @staticmethod
     def _hit_in(table: ElementTable | None, x: int, y: int) -> dict | None:
-        """The smallest element of `table` in view under a point, or None."""
+        """The smallest element of `table` in view under a point, or None.
+        Real accessibility elements win over recognized-text rows, as in `_hit`."""
         if table is None:
             return None
         hits = [
@@ -4610,7 +4615,10 @@ class Brain:
             # A row behind another app's window is not what a point there reaches.
             if not el.get("covered") and el["x"] <= x < el["x"] + el["w"] and el["y"] <= y < el["y"] + el["h"]
         ]
-        return min(hits, key=lambda h: (h[0], h[1]))[2] if hits else None
+        if not hits:
+            return None
+        ax = [h for h in hits if not is_ocr(h[2])]
+        return min(ax or hits, key=lambda h: (h[0], h[1]))[2]
 
     def _gate_hits(self, x: int, y: int) -> list[dict | None]:
         """What the gate judges a pixel line at a point by: the smallest
@@ -5868,6 +5876,13 @@ class Brain:
             out += self._gate_hits(a["x"], a["y"])
         elif v == "drag":
             out += self._gate_hits(a["x2"], a["y2"])
+        elif v in ("el_press", "el_type", "el_focus") and is_ocr(a.get("element")):
+            # Pressing a recognized-text row clicks its box centre: also
+            # name the AX control under that centre so the gate checks it.
+            el = a["element"]
+            ax = self._hit(el["x"] + el["w"] // 2, el["y"] + el["h"] // 2)
+            if ax is not None and not is_ocr(ax):
+                out.append(ax)
         elif (
             v in ("hold", "release")
             and (a.get("key") == "mouse" or (a.get("key") == "all" and "mouse" in self._planned_held))

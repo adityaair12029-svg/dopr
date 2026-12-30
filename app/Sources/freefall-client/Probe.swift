@@ -122,8 +122,8 @@ enum Probe {
                 + "\(Int(w.rect.width))x\(Int(w.rect.height))")
         }
         let pid = a.processIdentifier
-        let (all, _) = ElementReader.table(of: a, mapping: m)
-        let (kept, _) = ElementReader.table(of: a, mapping: m, keep: { snap, info in
+        let (all, _, _) = ElementReader.table(of: a, mapping: m)
+        let (kept, _, _) = ElementReader.table(of: a, mapping: m, keep: { snap, info in
             ScreenTableFilter.uncovered(snap, layer: info.layer, pid: pid, windows: windows)
         })
         print("frame \(m.shotW)x\(m.shotH): \(all.count) elements read, \(kept.count) not covered (sent)")
@@ -150,10 +150,10 @@ enum Probe {
             return
         }
         let t0 = Date()
-        var (entries, truncated) = ElementReader.table(of: a, mapping: m)
+        var (entries, truncated, _) = ElementReader.table(of: a, mapping: m)
         let first = Date().timeIntervalSince(t0) * 1000
         let t1 = Date()
-        (entries, truncated) = ElementReader.table(of: a, mapping: m)
+        (entries, truncated, _) = ElementReader.table(of: a, mapping: m)
         let warm = Date().timeIntervalSince(t1) * 1000
         print(String(format: "frame %dx%d, %d elements%@, read %.0f ms (warm %.0f ms)", m.shotW, m.shotH, entries.count,
                      truncated ? " (truncated)" : "", first, warm))
@@ -170,7 +170,13 @@ enum Probe {
             guard let cmd = CommandParser.parse(l)?.command, let n = cmd.element else { print("  REJECT \(l): not an element line"); continue }
             guard let e = byN[n] else { print("  FAIL \(l): no element #\(n)"); continue }
             let t = Date()
-            let out = exec.executeElement(cmd, node: e.ref, expected: e.snapshot, mapping: m)
+            let out: ExecOutcome
+            switch e.ref {
+            case .ax(let node):
+                out = exec.executeElement(cmd, node: node, expected: e.snapshot, mapping: m)
+            case .text(let target):
+                out = exec.executeTextElement(cmd, target: target, expected: e.snapshot, mapping: m)
+            }
             let obs = out.observed.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: " ")
             print(String(format: "  %@ %@  via=%@%@  %.0f ms  %@", out.ok ? "ok  " : "FAIL", l, out.via,
                          out.error.map { " error=\($0)" } ?? "", Date().timeIntervalSince(t) * 1000, obs))
@@ -193,13 +199,15 @@ enum Probe {
     /// only; for comparing two builds (scripts/e2e/ax_table_diff.py).
     static func dumpElements(of a: NSRunningApplication, mapping m: Mapping, reads: Int) {
         var tableMs: [Double] = [], snapshotMs: [Double] = []
-        var last: (entries: [ElementEntry<AXNode>], truncated: Bool) = ([], false)
+        var last: (entries: [ElementEntry<ElementTarget>], truncated: Bool, textMs: Double?) = ([], false, nil)
         for _ in 0..<max(1, reads) {
             let t0 = Date()
             last = ElementReader.table(of: a, mapping: m)
             tableMs.append(Date().timeIntervalSince(t0) * 1000)
             let t1 = Date()
-            for e in last.entries { _ = ElementReader.snapshot(e.ref) }
+            for e in last.entries {
+                if case .ax(let node) = e.ref { _ = ElementReader.snapshot(node) }
+            }
             snapshotMs.append(Date().timeIntervalSince(t1) * 1000)
         }
         let dump = ElementsDump(frame: [m.shotW, m.shotH], truncated: last.truncated, elements: last.entries.map(\.info),

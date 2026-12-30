@@ -158,13 +158,13 @@ private final class NoProcessApp: NSRunningApplication {
         // Another app's window over the top-left corner.
         s.screenWindows = { [ScreenTableFilter.Window(pid: pid + 1, rect: CGRect(x: 0, y: 0, width: 50, height: 50))] }
         let read = Locked<(pid: pid_t?, kept: [Bool])?>(nil)
-        s.readTable = { app, _, keep in
+        s.readTable = { app, _, keep, _, _, _ in
             func at(_ x: Double, _ layer: String? = nil) -> Bool {
                 keep?(ElementSnapshot(role: "AXButton", name: "x", frame: [x, x, 10, 10], enabled: true, pid: pid),
                       AXElementInfo(role: "AXButton", title: "x", x: 0, y: 0, w: 10, h: 10, layer: layer)) ?? true
             }
             read.set((app?.processIdentifier, [at(10), at(100), at(10, "menu")]))
-            return ([], false)
+            return ([], false, nil)
         }
         let m = Mapping(shotW: 128, shotH: 96, display: DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 64, heightPt: 48, scale: 2))
         s.refreshElements(seq: 1, mapping: m)
@@ -208,10 +208,10 @@ private final class NoProcessApp: NSRunningApplication {
         if let task { s.noteTask(task) }
         let others = windows?(pid) ?? [ScreenTableFilter.Window(pid: pid + 1, rect: CGRect(x: 0, y: 0, width: 50, height: 50))]
         s.screenWindows = { others }
-        s.readTable = { app, _, keep in
+        s.readTable = { app, _, keep, _, _, _ in
             // ElementReader.table with synthetic elements: `keep` drops
             // before numbering, as there; no app, no rows, as there.
-            guard app != nil else { return ([], false) }
+            guard app != nil else { return ([], false, nil) }
             let entries = rows.map { role, title, value, at in
                 // A text field row with every text attribute set, as a reader that forgot the rule would give it.
                 let all = role == "AXButton" ? nil : title
@@ -219,10 +219,10 @@ private final class NoProcessApp: NSRunningApplication {
                                                         x: 0, y: 0, w: 10, h: 10, help: all, ancestor: all, dialog: all),
                              actionable: true,
                              snapshot: ElementSnapshot(role: role, name: title, frame: [at, at, 10, 10], enabled: true, pid: pid),
-                             ref: AXNode.application(pid: 1))
+                             ref: ElementTarget.ax(AXNode.application(pid: 1)))
             }
             let (numbered, cut) = ElementOrdering.numbered(entries.filter { keep?($0.snapshot, $0.info) ?? true })
-            return (numbered, cut)
+            return (numbered, cut, nil)
         }
         var out: (infos: [AXElementInfo], covered: [Int]?)?
         s.tablePublished = { infos, _, covered in out = (infos, covered) }

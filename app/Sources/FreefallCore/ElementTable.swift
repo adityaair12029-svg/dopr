@@ -311,6 +311,7 @@ public enum ElementOrdering {
 
     public static func numbered<Ref>(_ items: [ElementEntry<Ref>], limit: Int = defaultLimit) -> ([ElementEntry<Ref>], Bool) {
         func group(_ e: ElementEntry<Ref>) -> Int {
+            if e.info.source == "text" { return 8 }  // recognized text rows stay after the AX table
             let base = e.info.layer == nil ? 4 : 0
             if e.actionable {
                 if !e.snapshot.enabled { return base + 2 }

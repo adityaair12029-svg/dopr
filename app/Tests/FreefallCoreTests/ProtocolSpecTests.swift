@@ -99,9 +99,10 @@ import Testing
                              captured: 0.5)
         #expect(try keys(meta).isSubset(of: known("FrameMeta")))
         let el = AXElementInfo(role: "AXButton", title: "Go", x: 1, y: 2, w: 3, h: 4, n: 1, enabled: false,
-                               help: "Go there", ancestor: "Toolbar", dialog: "Delete it?")
+                               help: "Go there", ancestor: "Toolbar", dialog: "Delete it?", source: "text")
         #expect(try keys(AXElements(table: "t", frameSeq: 1, frame: [2, 3], elements: [el], truncated: true, app: "Notes", covered: [1], readT: 2.5)).isSubset(of: known("AXElements")))
         #expect(try keys(el).isSubset(of: known("AXElement")))
+        #expect(try keys(el).contains("source"))
         let read = AXFocusRead(role: "AXTextField", title: "Search", context: "Find", after_cmd: "c_000000000002",
                                bundle: "com.example.fixture", keys_bundle: "com.example.fixture", secure: true, standard_no_default: false)
         #expect(try keys(read) == known("AXFocusRead"))

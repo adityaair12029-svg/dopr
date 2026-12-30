@@ -406,6 +406,8 @@ public final class Executor {
 
     /// The frontmost app's pid: where drive-mode key events land.
     public var frontmostPID: () -> pid_t? = { Apps.frontmost?.processIdentifier }
+    /// Running pid for a target app name/bundle id. Replaceable in tests.
+    public var appPID: (String) -> pid_t? = { Apps.find($0)?.processIdentifier }
     /// Candidate apps of open menu bar panels (Control Center, a menu extra),
     /// front to back: with no target app in Drive, element lines and the
     /// whole-screen table use the first candidate that lists elements instead
@@ -594,7 +596,7 @@ public final class Executor {
     /// `targetPID(at: nil)` without the launch wait, changing nothing: for the
     /// state report on the main thread, which must never block (public #3444).
     public func keysTarget() -> KeysTarget {
-        if let name = targetApp { return Apps.find(name).map { .app($0.processIdentifier) } ?? .none }
+        if let name = targetApp { return appPID(name).map { .app($0) } ?? .none }
         // Drive posts keys as HID events: they land in the app in front, as
         // `elementApp` and `focusIsSecure` say, whatever app an element line
         // last acted in. `press #N` in a browser, then `open "TextEdit"`,
@@ -2918,7 +2920,7 @@ public final class Executor {
     /// went to while it runs, else the app in front; in Drive and Guide the
     /// app in front. Never Freefall, so with Freefall in front there is none.
     public func elementApp() -> pid_t? {
-        if let name = targetApp { return Apps.find(name)?.processIdentifier }
+        if let name = targetApp { return appPID(name) }
         if mode == .background || mode == .dryRun, let last = lastPID, last != ownPID, isRunning(last) { return last }
         if mode != .background, mode != .dryRun, let panel = screenPanelPID() { return panel }
         guard let f = frontmostPID(), f != ownPID else { return nil }
@@ -3265,6 +3267,53 @@ public final class Executor {
         default:
             return fail("bad_command: not an element command")
         }
+    }
+
+    /// Act on a recognized-text row (`source: "text"`): `press #N` clicks the
+    /// centre of its box in Drive mode and posts a per-process click in
+    /// Background mode (never AX-first, because there is no AX element).
+    /// `point #N` shows it in Guide; other element verbs are refused.
+    public func executeTextElement(_ cmd: Command, target: TextTarget, expected: ElementSnapshot, mapping: Mapping?) -> ExecOutcome {
+        injected.begin()
+        defer { injected.end() }
+        commandDepth += 1
+        defer { commandDepth -= 1 }
+        if commandDepth == 1 { pillMoved = false }
+        selectedAll = nil
+        lastClickForFocus = nil
+        func fail(_ why: String, _ detail: String? = nil) -> ExecOutcome {
+            ExecOutcome(ok: false, error: why, via: "none", observed: detail.map { ["detail": $0] } ?? [:])
+        }
+        if mode == .guide && !cmd.isGuideSafe { return fail(Self.guideRefusal) }
+        let pid: pid_t?
+        if let name = targetApp { pid = appPID(name) } else { pid = elementApp() }
+        guard let pid else { return fail("no_target_app") }
+        guard expected.pid == pid else {
+            if Self.isPromptHost(bundleOfPID(pid)) { return fail(Self.systemPromptInFront, Self.systemPromptDetail) }
+            return fail("off_target_element")
+        }
+        let g = expected.frame
+        let center = expected.center.map { CGPoint(x: $0.x, y: $0.y) }
+        if cmd.isShow {
+            var out = ExecOutcome(ok: true, via: "overlay", postedAt: clock.now(), observed: ["source": "text"], cursor: center)
+            if g.count == 4 { out.area = CGRect(x: g[0], y: g[1], width: g[2], height: g[3]) }
+            return out
+        }
+        guard case .pressElement = cmd else { return fail("bad_command: text rows only support press #N") }
+        guard let m = mapping else { return fail("no_frame_mapping") }
+        if let center, Self.covered(at: center, pid: pid, hasTarget: targetApp != nil, top: topPID) {
+            return fail(Self.coveredByWindow)
+        }
+        let cx = min(max(target.x + target.w / 2, 0), max(0, m.shotW - 1))
+        let cy = min(max(target.y + target.h / 2, 0), max(0, m.shotH - 1))
+        // Background must bypass AX-first: a text row has no AX element.
+        let saved = preferAX
+        if mode == .background { preferAX = false }
+        defer { preferAX = saved }
+        var out = execute(.click(x: cx, y: cy, button: .left, count: 1), mapping: m)
+        if let center { out.cursor = center }
+        if out.ok { out.observed["source"] = "text" }
+        return out
     }
 
     /// `press cmd+end` (or cmd+home) as Cmd+Down (Cmd+Up) while a text input

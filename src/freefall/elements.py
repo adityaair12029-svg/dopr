@@ -413,6 +413,11 @@ def _element(e: Any, w: int, h: int) -> dict | None:
         el["layer"] = e["layer"]
     if e.get("suggestion") is True:
         el["suggestion"] = True
+    source = e.get("source")
+    if source is not None:
+        if source not in ("ax", "text"):
+            raise ValueError("invalid element source")
+        el["source"] = source
     return el
 
 

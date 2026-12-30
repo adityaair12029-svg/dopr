@@ -89,7 +89,7 @@ private final class LockedFlag: @unchecked Sendable {
         }
         s.tableSourceShowing = { _ in .init() }
         s.screenWindows = { [] }
-        s.readTable = { _, _, _ in ([], false) }
+        s.readTable = { _, _, _, _, _, _ in ([], false, nil) }
         s.readMenuBar = { _ in [] }
         let m = Mapping(shotW: 128, shotH: 96,
                         display: DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 64, heightPt: 48, scale: 2))

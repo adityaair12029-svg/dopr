@@ -25,6 +25,13 @@ public struct SessionConfig {
     /// picks this shorter one. 10 matches the old hard cap.
     public var confirmCountdown: Double = 10
     public var capture = CaptureOptions()
+    /// On-device text recognition for frames whose app exposes few AX controls.
+    public var textRecognitionEnabled = true
+    /// Replaceable in tests; nil behavior is a no-op, default is Vision.
+    public var textRecognizer: TextRecognizing = VisionTextRecognizer()
+    /// Whole-screen capture: owner of the frontmost window under a global
+    /// point, for keeping only recognized text that belongs to the target app.
+    public var windowOwner: (CGPoint) -> pid_t? = { WindowOwnership.frontmostOwner(at: $0) }
     /// Private mode with a target app: frames, element tables, AX answers and
     /// the reported frontmost app stay limited to that app.
     public var isPrivate: Bool { captureMode.guardsFrames(targetApp: targetApp) }
@@ -329,7 +336,7 @@ public final class ClientSession {
         }
     }
 
-    func recordFrameMenuItems(seq: UInt32, entries: [ElementEntry<AXNode>]) {
+    func recordFrameMenuItems<Ref>(seq: UInt32, entries: [ElementEntry<Ref>]) {
         let items = entries.filter { $0.info.role == "AXMenuItem" }.map {
             (rect: CGRect(x: $0.info.x, y: $0.info.y, width: $0.info.w, height: $0.info.h),
              title: ($0.info.title ?? "").isEmpty ? ($0.info.label ?? "") : ($0.info.title ?? ""))
@@ -1404,7 +1411,10 @@ public final class ClientSession {
             DispatchQueue.main.async {
                 guard let self else { return }
                 if !numbered.isEmpty {
-                    let tableID = self.tables.add(numbered)
+                    let targetEntries = numbered.map {
+                        ElementEntry(info: $0.info, actionable: $0.actionable, snapshot: $0.snapshot, ref: ElementTarget.ax($0.ref))
+                    }
+                    let tableID = self.tables.add(targetEntries)
                     self.send(EventType.axResult, AXResult(queryID: q.query_id, app: appName,
                                                            elements: numbered.map(\.info), frame: size, table: tableID))
                     self.events.axQuery(q, numbered.count, ms)
@@ -1471,15 +1481,15 @@ public final class ClientSession {
         latest = f.mapping
         latestFrameJPEG = (f.jpeg, f.mapping, f.seq)
         events.frame(f)
-        refreshElements(seq: f.seq, mapping: f.mapping)
+        refreshElements(seq: f.seq, mapping: f.mapping, jpeg: f.jpeg)
     }
 
     // MARK: element tables (ax.elements)
 
-    var tables = ElementTableStore<AXNode>()
-    var lastTable: (id: String, entries: [ElementEntry<AXNode>], size: [Int], app: String?, covered: [Int]?, menuBar: [String]?)?
+    var tables = ElementTableStore<ElementTarget>()
+    var lastTable: (id: String, entries: [ElementEntry<ElementTarget>], size: [Int], app: String?, covered: [Int]?, menuBar: [String]?)?
     var readingElements = false
-    var pendingElements: (seq: UInt32, mapping: Mapping)?
+    var pendingElements: (seq: UInt32, mapping: Mapping, jpeg: Data?)?
     public private(set) var elementReads: [Double] = []  // ms per table read, for logs and benches
 
     /// Tables come with the whole screen shared and no target app too: the
@@ -1500,9 +1510,11 @@ public final class ClientSession {
     public var coveredTextAllowed: () -> Bool = { true }
     /// The reads behind a table, off the main thread: a page menu the last
     /// press opened is walked first (Executor.openMenuOpener). Replaceable in tests.
-    lazy var readTable: (NSRunningApplication?, Mapping, ((ElementSnapshot, AXElementInfo) -> Bool)?)
-        -> (entries: [ElementEntry<AXNode>], truncated: Bool) = { [weak self] app, mapping, keep in
-            ElementReader.table(of: app, mapping: mapping, keep: keep, menuOpener: self?.executor.openMenuOpener)
+    lazy var readTable: (NSRunningApplication?, Mapping, ((ElementSnapshot, AXElementInfo) -> Bool)?, Data?,
+                         TextRecognizing?, ((CGPoint) -> pid_t?)?)
+        -> (entries: [ElementEntry<ElementTarget>], truncated: Bool, textMs: Double?) = { [weak self] app, mapping, keep, jpeg, recognizer, owner in
+            ElementReader.table(of: app, mapping: mapping, jpeg: jpeg, recognizer: recognizer, windowOwner: owner,
+                                keep: keep, menuOpener: self?.executor.openMenuOpener)
         }
     /// Top-level menu bar titles of the table's app, read off the main thread. Replaceable in tests.
     var readMenuBar: (NSRunningApplication?) -> [String] = { AXSearch.menuBarTitles(of: $0) }
@@ -1614,16 +1626,18 @@ public final class ClientSession {
     /// in Drive that is no app, and the table is empty. Password fields are
     /// listed by role and frame only in both (ElementReader). One read at a
     /// time; the newest frame waiting goes next.
-    func refreshElements(seq: UInt32, mapping: Mapping) {
+    func refreshElements(seq: UInt32, mapping: Mapping, jpeg: Data? = nil) {
         guard config.targetApp != nil || screenTables, !stopped else { return }
         let bound = capturer?.bound
         if config.isPrivate && bound == nil { return }
         if readingElements {
-            pendingElements = (seq, mapping)
+            pendingElements = (seq, mapping, jpeg)
             return
         }
         readingElements = true
         let target = config.targetApp
+        let recognizer: TextRecognizing? = config.textRecognitionEnabled ? config.textRecognizer : nil
+        let owners: ((CGPoint) -> pid_t?)? = config.isPrivate ? nil : config.windowOwner
         let screenAppLookup = screenTableApp
         let hides = sourceHidden  // read with the table, off the main thread (window list, AX)
         // Whole screen: the covered elements of the task's target app are
@@ -1654,10 +1668,14 @@ public final class ClientSession {
                 }
                 if taskTarget { isCovered = covered } else { keep = { !covered($0, $1) } }
             }
-            let (entries, truncated) = read(app, mapping, keep)
+            let (entries, truncated, textMs) = read(app, mapping, keep, jpeg, recognizer, owners)
             let menuBar = menuBarOf(app)
             let readT = clock.now()  // the app may have moved on since the frame: the brain pairs by this time
-            let containers = containersOf(entries)
+            let axEntries = entries.compactMap { e -> ElementEntry<AXNode>? in
+                guard case .ax(let node) = e.ref else { return nil }
+                return ElementEntry(info: e.info, actionable: e.actionable, snapshot: e.snapshot, ref: node)
+            }
+            let containers = containersOf(axEntries)
             let coveredRows = isCovered.map { f in entries.filter { f($0.snapshot, $0.info) }.compactMap(\.info.n) }
             let name = target == nil ? app?.localizedName.map { String($0.prefix(80)) } : nil
             let ms = Date().timeIntervalSince(t0) * 1000
@@ -1667,23 +1685,26 @@ public final class ClientSession {
                 self.recordFrameContainers(seq: seq, containers: containers)
                 self.elementReads.append(ms)
                 if self.elementReads.count > 200 { self.elementReads.removeFirst(100) }
+                if let textMs {
+                    self.events.log("text recognition: \(Int(textMs.rounded())) ms (observation clock \(String(format: "%.2f", self.clock.now()))s)")
+                }
                 self.publishTable(seq: seq, mapping: mapping, entries: entries, truncated: truncated, app: name,
                                   covered: coveredRows.flatMap { $0.isEmpty ? nil : $0 }, readT: readT,
                                   menuBar: menuBar.isEmpty ? nil : menuBar)
                 if let next = self.pendingElements {
                     self.pendingElements = nil
-                    self.refreshElements(seq: next.seq, mapping: next.mapping)
+                    self.refreshElements(seq: next.seq, mapping: next.mapping, jpeg: next.jpeg)
                 }
             }
         }
     }
 
-    func publishTable(seq: UInt32, mapping: Mapping, entries read: [ElementEntry<AXNode>], truncated: Bool, app: String? = nil,
+    func publishTable(seq: UInt32, mapping: Mapping, entries read: [ElementEntry<ElementTarget>], truncated: Bool, app: String? = nil,
                       covered: [Int]? = nil, readT: Double? = nil, menuBar: [String]? = nil) {
         // Password fields carry no text at all, covered or in view, in a
         // target app's table or a whole-screen one (the reader lists them by
         // role and frame; this holds whatever a reader gives).
-        let entries = read.map { e -> ElementEntry<AXNode> in
+        let entries = read.map { e -> ElementEntry<ElementTarget> in
             var e = e
             if ElementContext.isSecure(role: e.info.role, subrole: e.snapshot.role) { e.info = ElementContext.textFree(e.info) }
             return e
@@ -2355,7 +2376,7 @@ public final class ClientSession {
     /// limits), show it, then acknowledge. A refusal is an ordinary error
     /// (draw_secure_field, draw_limit, draw_paused); the brain only tells the
     /// model, the run goes on.
-    func runDraw(_ cmd: WireCommand, _ spec: DrawSpec, mapping: Mapping?, element: (node: AXNode, frame: CGRect)?, ticket: UUID) {
+    func runDraw(_ cmd: WireCommand, _ spec: DrawSpec, mapping: Mapping?, element: (node: AXNode?, frame: CGRect)?, ticket: UUID) {
         func done(_ out: ExecOutcome) { if generation == ticket { finish(cmd, out) } }
         guard let o = overlay else {
             done(ExecOutcome(ok: true, via: "overlay", postedAt: clock.now()))
@@ -2399,7 +2420,7 @@ public final class ClientSession {
             // The window it sits on (it follows that window), and that app's
             // password fields: frames only, never values, never sent.
             guard let self else { return }
-            let pid = target.flatMap { Apps.find($0)?.processIdentifier } ?? element?.node.pid
+            let pid = target.flatMap { Apps.find($0)?.processIdentifier } ?? element?.node?.pid
             let found = free ? (window: nil, fields: []) : self.drawLookup(center, pid, element == nil)
             let win = found.window
             let covers = SecureFields.covers(place, shape: spec.shape, fields: found.fields)
@@ -2417,7 +2438,7 @@ public final class ClientSession {
                     if spec.shape.isInk { start += o.model.trace(place.points, duration: drawTime) }
                 }
                 let item = DrawItem(spec: spec, place: place, start: start, drawTime: drawTime, window: win?.id,
-                                    onElement: element != nil)
+                                    onElement: element?.node != nil)
                 do {
                     try store.add(item, element: element?.node)
                 } catch DrawError.limit(let why) {
@@ -2805,20 +2826,28 @@ public final class ClientSession {
             return
         }
         if let entry = tables.lookup(table: ref.table, n: ref.n) {
-            let mapping = latest
+            let mapping = cmd.frame_seq.flatMap { frames[$0] } ?? latest
             if let o = overlay, let c = entry.snapshot.center, config.flyToTargets, !command.isShow {
                 o.model.fly(to: CGPoint(x: c.x, y: c.y))
             }
             work.async { [weak self] in
                 // Stopped while this waited on the queue: post nothing.
                 guard let self, self.generation == ticket else { return }
-                let out = backend.executeElement(command, node: entry.ref, expected: entry.snapshot, mapping: mapping,
+                let out: ExecOutcome
+                switch entry.ref {
+                case .ax(let node):
+                    out = backend.executeElement(command, node: node, expected: entry.snapshot, mapping: mapping,
                                                  axOnly: cmd.ax_only == true, confirmed: cmd.confirmed == true,
                                                  toggle: cmd.toggle == true)
+                case .text(let target):
+                    out = backend.executeTextElement(command, target: target, expected: entry.snapshot, mapping: mapping)
+                }
                 DispatchQueue.main.async {
                     guard self.generation == ticket else { return }
                     if out.ok, case .draw(let d) = command, let area = out.area {
-                        self.runDraw(cmd, d, mapping: mapping, element: (entry.ref, area), ticket: ticket)
+                        var node: AXNode?
+                        if case .ax(let n) = entry.ref { node = n }
+                        self.runDraw(cmd, d, mapping: mapping, element: (node, area), ticket: ticket)
                         return
                     }
                     if out.ok, command.isShow { self.show(command, mapping: mapping, outcome: out) }
