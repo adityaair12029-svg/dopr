@@ -56,8 +56,18 @@ struct HistoryView: View {
         .tint(P.canopy)
         .frame(width: 780, height: 520)
         .onAppear {
+            showAllIfAsked()
             if selection == nil { selection = Self.detailTask(from: state.tasks, matching: query, selection: nil)?.id }
         }
+        .onChange(of: state.historyShowAll) { _, asked in if asked { showAllIfAsked() } }
+    }
+
+    /// Recent's "See all" (AppState.historyShowAll): the whole list, once. A
+    /// selection the search hid is kept, and shows again.
+    func showAllIfAsked() {
+        guard state.historyShowAll else { return }
+        state.historyShowAll = false
+        query = ""
     }
 
     func row(_ t: TaskRecord) -> some View {

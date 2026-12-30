@@ -460,6 +460,10 @@ final class AppState: ObservableObject {
     @Published var status: ConnectionStatus = .off
     @Published var label: BuddyState = .idle
     @Published var tasks: [TaskRecord] = []
+    /// Recent's "See all" asked for the whole list (public #3322): History
+    /// clears its search when it next appears, or at once if it is open. The
+    /// footer's History button does not ask, so it keeps the search.
+    @Published var historyShowAll = false
     @Published var draft = ""
     @Published var listening = false
     @Published var live = false
