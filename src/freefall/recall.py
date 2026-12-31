@@ -111,7 +111,8 @@ def _subject(text: str, attribute: re.Match[str]) -> set[str]:
     # In English a question may put the subject after the field name.
     suffix = re.match(r"\s+(?:does|for|of)\s+([^?.,]+)", text[attribute.end() :], re.I)
     if suffix:
-        prefix = suffix[1]
+        # A statement such as "spending limit for project A is 200" names project A.
+        prefix = re.split(r"\s+is\s+", suffix[1], maxsplit=1, flags=re.I)[0]
     # Keep "project A's budget" identifiable as project A before tokenization.
     subject = _FILLER.sub(" ", re.sub(r"(?<=\w)['’]s\s*$", "", prefix, flags=re.I))
     # "project" and 项目 are filler. Keep a one-character project ID
@@ -266,6 +267,7 @@ def _field_key(label: str) -> str:
         label = f"{match[1]} {match[2]}"
     label = re.sub(r"\bdue\s+date$", "deadline", label, flags=re.I)
     label = re.sub(r"\bcode-name$", "codename", label, flags=re.I)
+    label = re.sub(r"\bspending\s+cap$", "spending limit", label, flags=re.I)
     label = re.sub(r"交付截止日期$", "截止日期", label)
     label = re.sub(r"(例会|周会|会议)时间$", r"\1", label)
     return _normalize(label)

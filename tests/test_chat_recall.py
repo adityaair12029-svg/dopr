@@ -660,6 +660,18 @@ def test_comparison_and_generic_meeting_questions_can_use_both_schedules():
             "owner of project B",
         ),
         (
+            "Our travel spending limit is 120.",
+            "Our spending cap for travel is 250.",
+            "What is our travel spending limit?",
+            "travel spending limit",
+        ),
+        (
+            "My project A’s spending cap is 340.",
+            "My spending limit for project A is 550.",
+            "What is my spending cap for project A?",
+            "my project A spending cap",
+        ),
+        (
             "Our budget for the sales team is 320.",
             "Our sales team budget is 910.",
             "What is the budget for the sales team?",
