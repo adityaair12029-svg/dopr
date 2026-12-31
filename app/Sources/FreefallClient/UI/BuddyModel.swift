@@ -325,8 +325,8 @@ public final class BuddyModel: ObservableObject {
 
     public func requestConfirm(id: String, summary: String, countdown: Double) {
         confirm = Confirm(id: id, summary: summary, total: max(1, countdown), start: clock())
-        set(state: .waiting, text: "Waiting for you")
-        Announcer.shared.announce("Freefall wants to \(summary.lowercased()). Cancels in \(Int(countdown)) seconds", high: true)
+        set(state: .waiting, text: L10n.text("Waiting for you"))
+        Announcer.shared.announce(L10n.text("Freefall wants to \(L10n.spokenSummary(summary)). Cancels in \(Int(countdown)) seconds"), high: true)
     }
 
     /// A "no" always counts, at once. A "yes" counts only from the user:

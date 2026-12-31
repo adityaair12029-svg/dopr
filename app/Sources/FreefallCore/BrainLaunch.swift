@@ -308,12 +308,11 @@ public enum BrainLaunch {
         let name = m.isEmpty ? local.defaultModel : m
         if Disclosure.isOllamaCloud(name) {
             // A cloud tag: Ollama on this Mac passes the requests on to its own servers.
-            return "Ollama's cloud: \(name) runs on Ollama's servers, not on this Mac, so your screen goes there. "
-                + "Install Ollama and sign in to it, then run ollama pull \(name) once in Terminal."
+            return L10n.text("Ollama's cloud: \(name) runs on Ollama's servers, not on this Mac, so your screen goes there. Install Ollama and sign in to it, then run ollama pull \(name) once in Terminal.")
         }
-        let size = name == local.defaultModel ? " (a 3.3 GB download)" : ""
-        return "Ollama on this Mac. No key, no cloud. Install Ollama, then run ollama pull \(name) once in "
-            + "Terminal\(size). Freefall never downloads it for you."
+        let size = name == local.defaultModel ? L10n.text(" (a 3.3 GB download)") : ""
+        return L10n.text("Ollama on this Mac. No key, no cloud. Install Ollama, then run ollama pull \(name) once in ")
+            + L10n.text("Terminal\(size). Freefall never downloads it for you.")
     }
 
     /// "OpenRouter" + "google/gemini-3.1-flash-lite" -> "openrouter:google/gemini-3.1-flash-lite".

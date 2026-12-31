@@ -91,7 +91,7 @@ extension OnboardingView {
                                       openAIKey: state.keyIsSaved("OPENAI_API_KEY"),
                                       localBaseURL: state.localBaseURL, voiceLocal: state.voiceStaysLocal,
                                       brainURL: state.brainAddress)
-        return r.isEmpty ? "Data stays on this Mac" : "Data goes to \(Disclosure.list(r))"
+        return r.isEmpty ? L10n.text("Data stays on this Mac") : L10n.text("Data goes to \(Disclosure.list(r))")
     }
 
     func pick(_ name: String) {
@@ -343,13 +343,13 @@ extension OnboardingView {
                     .font(.callout).foregroundStyle(OB.ink)
             }
             if chosen.vendor == "anthropic" {
-                Text("Opening an app runs locally. Model tasks need a separate Anthropic API key, even with a Claude subscription.")
+                Text(L10n.text("Opening an app runs locally. Model tasks need a separate Anthropic API key, even with a Claude subscription."))
                     .font(.callout).fixedSize(horizontal: false, vertical: true)
                 if let url = URL(string: "https://\(chosen.keyHint)") {
-                    Link("Get an Anthropic API key", destination: url)
+                    Link(L10n.text("Get an Anthropic API key"), destination: url)
                 }
             }
-            Text("Get one at \(chosen.keyHint). Kept as \(account) in your login Keychain.")
+            Text(L10n.text("Get one at \(chosen.keyHint). Kept as \(account) in your login Keychain."))
                 .font(.callout).foregroundStyle(OB.ink2)
         }
     }
