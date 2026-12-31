@@ -11,7 +11,9 @@ from freefall.server.dispatch import stale
 from freefall.types import Frame
 
 SIZE = (200, 200)
-OLD_S = 2.0  # past the age at which pixels are compared
+# Fixed timestamps, in session clock seconds: no test here reads a clock.
+CAPTURED = 100.0
+LATER = 102.0  # old enough for the pixels to be compared
 
 
 def frame(box=None):
@@ -21,7 +23,7 @@ def frame(box=None):
         img.paste("black", box)
     buf = BytesIO()
     img.save(buf, "PNG")  # lossless: a JPEG would spread the change past the box
-    return Frame(buf.getvalue(), *SIZE, 0.0)
+    return Frame(buf.getvalue(), *SIZE, CAPTURED)
 
 
 def button(x, y):
@@ -29,13 +31,13 @@ def button(x, y):
     return (x - 8, y - 8, x + 9, y + 9)
 
 
-def is_stale(line, box, age=OLD_S):
-    return stale(parse_line(line), frame(), frame(box), age)
+def is_stale(line, box, now=LATER):
+    return stale(parse_line(line), frame(), frame(box), now)
 
 
-@pytest.mark.parametrize("age,want", [(1.499, False), (1.5, False), (1.5005, True), (1.502, True)])
-def test_a_changed_target_is_trusted_up_to_the_age_limit(age, want):
-    assert is_stale("click 100 100", button(100, 100), age) is want
+@pytest.mark.parametrize("now,want", [(101.499, False), (101.5, False), (101.5005, True), (101.502, True)])
+def test_a_changed_target_is_trusted_up_to_the_age_limit(now, want):
+    assert is_stale("click 100 100", button(100, 100), now) is want
 
 
 @pytest.mark.parametrize("line", ["drag 60 60 140 120", "drag 140 120 60 60"], ids=["down-right", "up-left"])
