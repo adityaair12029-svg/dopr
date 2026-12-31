@@ -21,7 +21,7 @@ from ..decide.base import Decider
 from ..decide.structured import number as decision_number
 from .early import EarlyTranscriber
 from .stt import STT
-from .utterance import clean_transcript
+from .utterance import clean_transcript, is_stop
 from .vad import EnergyVAD
 
 INTENT_COMPLETE = dq.Question(
@@ -37,7 +37,7 @@ INTENT_COMPLETE = dq.Question(
 
 @dataclass
 class VoiceEvent:
-    kind: str  # partial | intent | final | ignored | stt_error
+    kind: str  # partial | intent | final | ignored | stop | stt_error
     text: str
     t: float  # seconds since pipeline start
     probability: float | None = None
@@ -138,6 +138,10 @@ class VoicePipeline:
     joined: tuple[str, str] | None = field(default=None, init=False)
     on_intent: Callable[[str], Awaitable[None] | None] | None = None
     on_final: Callable[[str], Awaitable[None] | None] | None = None
+    # The user said only a stop word (utterance.is_stop). It is never judged
+    # as addressed or not: a stop must not be lost to a wrong or failed answer.
+    on_stop: Callable[[str], Awaitable[None] | None] | None = None
+    _stop_segment: str = field(default="", init=False)  # a stop word said after a pause
 
     async def _addressed(self, text: str, partial: bool = False) -> tuple[float | None, float]:
         """P(addressed to agent). For partials, batch `intent_complete` in the
@@ -212,6 +216,8 @@ class VoicePipeline:
             # never fires, so the final judges each segment (_addressed_segments).
             if self._fired or breaks or len(text.split()) < self.min_words_for_intent:
                 return
+            if is_stop(text):
+                return  # never a request; the final transcript stops (_final)
             p, dms = await self._addressed(text, partial=True)
             if accept_partials and p is not None and p >= self.act_threshold and not self._fired:
                 self._fired = True
@@ -326,6 +332,9 @@ class VoicePipeline:
         if fired:
             head = texts.pop(0) or self._fired_text
         texts = [t for t in texts if t]
+        self._stop_segment = next((t for t in texts if is_stop(t)), "")
+        if self._stop_segment:
+            return "", 0.0, False  # the whole utterance is a stop (_final)
         before = [head] if head else []
 
         async def judge(i: int, text: str):
@@ -366,6 +375,10 @@ class VoicePipeline:
             self.joined = (kept[0], " ".join(kept[1:]))
         return " ".join(kept), decide_ms, failed
 
+    async def _stop(self, text: str, start: float, stt_ms: float) -> None:
+        self.events.append(VoiceEvent("stop", text, time.monotonic() - start, stt_ms=stt_ms))
+        await self._emit(self.on_stop, text)
+
     async def _final(
         self,
         pcm: bytes,
@@ -377,6 +390,7 @@ class VoicePipeline:
         t0 = time.perf_counter()
         fired = self._fired
         self.joined = None
+        self._stop_segment = ""
         # Pauses inside the utterance, after the fired partial when one fired.
         breaks = tuple(b for b in breaks if not fired or b >= self._fired_bytes) if self.decider is not None else ()
         try:
@@ -386,6 +400,9 @@ class VoicePipeline:
             text = clean_transcript(text)
             stt_ms = (time.perf_counter() - t0) * 1000
             if not text:
+                return
+            if is_stop(text):
+                await self._stop(text, start, stt_ms)
                 return
             # The whole text gates, as without pauses: background speech (a
             # read book, a TV) whose one question would read as addressed on
@@ -409,6 +426,9 @@ class VoicePipeline:
             reason = stt_failure_reason(exc)
             self.stt_failures.append(reason)
             self.events.append(VoiceEvent("stt_error", reason, time.monotonic() - start))
+            return
+        if self._stop_segment:
+            await self._stop(self._stop_segment, start, stt_ms)
             return
         if judged is not None:
             # This utterance's failure only: the session flag (read by the
