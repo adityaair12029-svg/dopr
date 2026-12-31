@@ -68,8 +68,9 @@ def moved_rect(a: Image.Image, b: Image.Image, level: float) -> list[int] | None
 
 
 class ChangeGate:
-    """Keep a frame when it differs from the last kept frame, or when
-    `heartbeat_s` has passed so the model never works from a stale view.
+    """Keep a frame when it differs from the last changed frame, or when
+    `heartbeat_s` has passed so the model never works from a stale view. A
+    heartbeat keep leaves the comparison frame alone, so a slow change adds up.
 
     Three checks, cheapest first. The same size and the same gray pixels,
     byte for byte: no change, nothing more to compute (an idle screen). A new
@@ -130,10 +131,10 @@ class ChangeGate:
                     rect = r or []
         heartbeat = self.last_kept_t is None or (t - self.last_kept_t) >= self.heartbeat_s
         keep = changed or heartbeat
+        if changed:
+            self.last_thumb = th
+            self._last_gray, self._last_bytes, self._last_cells = gray, raw, cells
         if keep:
-            if th is not None:  # an identical frame keeps the baseline it already matches
-                self.last_thumb = th
-                self._last_gray, self._last_bytes, self._last_cells = gray, raw, cells
             self.last_kept_t = t
         self.rect = rect if changed else []
         return keep, changed, score

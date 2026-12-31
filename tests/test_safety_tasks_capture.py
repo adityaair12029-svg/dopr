@@ -1405,6 +1405,31 @@ def test_change_gate():
     assert g.check(white, 1.5)[:2] == (True, False)  # heartbeat
 
 
+def test_change_gate_adds_up_slow_changes_across_heartbeats():
+    from PIL import ImageDraw
+
+    def screen(*boxes, bg=245):
+        img = Image.new("RGB", (1280, 720), (bg, bg, bg))
+        d = ImageDraw.Draw(img)
+        for x, y, w, h, col in boxes:
+            # Pillow's rectangle includes both endpoints.
+            d.rectangle([x, y, x + w - 1, y + h - 1], fill=col)
+        return img
+
+    def changed_at(frames, step_s):
+        g = ChangeGate(heartbeat_s=2.0)
+        return [i for i, f in enumerate(frames) if g.check(f, i * step_s)[1]]
+
+    # A progress bar growing 2 px per heartbeat: each step alone is as narrow
+    # as a text caret, so it only shows if heartbeat keeps don't move the baseline.
+    assert changed_at([screen((200, 300, 2 + 2 * i, 16, (20, 140, 20))) for i in range(7)], 2.0) == [0, 3, 6]
+    # A fade of 1 gray level per heartbeat, under the threshold (1.5) each time.
+    assert changed_at([screen(bg=245 - i) for i in range(5)], 2.0) == [0, 2, 4]
+    # A blinking caret still never counts, however long it blinks.
+    caret = (400, 300, 2, 14, (0, 0, 0))
+    assert changed_at([screen(*[caret] * (i % 2)) for i in range(20)], 0.5) == [0]
+
+
 def test_ring_wait_for_change():
     async def go():
         ring = FrameRing(4)
