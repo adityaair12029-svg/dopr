@@ -47,7 +47,7 @@ commands and stops.
 
 ```
 freefall-linux [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME|pid:N]
-               [--max-width N]
+               [--window-title TITLE] [--max-width N]
 freefall-linux stop     stop the running client (see "Stop on any desktop")
 ```
 
@@ -157,6 +157,14 @@ formats") stops capture at once instead of after the 5 seconds.
 AT-SPI application name; two running instances are refused (use `pid:N`).
 The client sends `platform: "linux"` in session.create (the core derives it
 from the client name).
+
+Use `--private APP --window-title TITLE` to target one open window of an
+app, including apps that run several windows in one process. The exact title
+must identify one visible AT-SPI window of the app. Freefall uses that
+window's accessibility controls and a synthetic blank frame. This works
+without screen sharing on X11 and Wayland. Use dry-run to check the
+available controls and Background mode to act through them. Closing or
+hiding the selected window ends the run.
 
 What has run where:
 
