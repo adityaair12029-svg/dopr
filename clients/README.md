@@ -34,8 +34,8 @@ cargo run --manifest-path clients/Cargo.toml -p freefall-linux -- --fake --text 
 
 Modes: dry-run (the default), background (needs `--private`: it acts only on
 the bound app), guide (explain, point and draw; the client refuses every
-acting command itself) and drive (needs the app's consent flow, so the
-headless binaries refuse it).
+acting command itself) and drive (needs `--drive-consent`, and a desktop where
+the user's own input interrupts it — on Linux that means X11).
 
 During a Background task the clients normally capture about once a second.
 After a successful click, keystroke or accessibility action they check for
@@ -43,10 +43,26 @@ the result after about 250 ms. For actions in quick succession, they allow
 about 500 ms for the last change to appear while continuing to listen for
 commands and stops.
 
+`--mode drive` is refused unless the run also carries `--drive-consent`: the
+same flag and the same rule as the macOS headless client (`freefall-client
+--drive-consent`, which sets `driveConsent`). Without the flag the run stops
+with an error and stays dry-run, background or guide, and the session refuses
+every drive line (`safety::check_mode`). The disclosure step before the first
+frame still names who receives the screen.
+
+The flag alone does not start Drive: it posts real input, so it needs a desktop
+where the user's own pointer and keys interrupt it (a move or a press NACKs what
+is in flight and lets go of what the agent holds). On Linux that is the XInput2
+raw-event monitor, so Drive is refused on Wayland, where a client cannot see
+global input and the portals report an explicit stop shortcut only, and on X11
+when XInput2 did not start even though the stop file and SIGUSR1 work
+(`freefall_linux::drive_gate`, and the Drive row of the table below).
+
 ## Linux client
 
 ```
-freefall-linux [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME|pid:N]
+freefall-linux [--brain URL] [--text TEXT] [--mode dry-run|background|drive|guide] [--drive-consent]
+               [--private NAME|pid:N]
                [--max-width N]
 freefall-linux stop     stop the running client (see "Stop on any desktop")
 ```
@@ -70,7 +86,7 @@ names this flag.
 | Password manager windows (desktop apps) | the visible part blacked out of every frame, full screen and Private mode, by /proc name, executable or WM_CLASS, and the KDE wallet daemon's "KDE Wallet" and Seahorse's "Passwords and Keys" by exact WM_NAME (`privacy::is_password_manager`); a managed, non-32-bit window above covers it (`privacy::visible_vaults`); the list is read before and after each grab; `--show-password-managers` turns it off | not hidden: the portal hands over finished frames and lists no windows |
 | Accessibility (Private mode only) | AT-SPI over zbus, only connections whose pid (and start time) is the target, checked again for every bus name met while walking; password text never read (listed by role and frame only); full-screen runs never touch AT-SPI | same |
 | Background mode | AT-SPI Action (a press-like action only, never "action 0"), EditableText, Component.GrabFocus; pointer and keyboard untouched; coordinate input refused | same |
-| Drive mode | XTest (refused while the user holds a modifier; the agent's own held keys do not count) | RemoteDesktop portal; in Private mode pointer points are relative to the picked window |
+| Drive mode | XTest (refused while the user holds a modifier; the agent's own held keys do not count); needs the XInput2 monitor, so refused when it did not start | refused: the RemoteDesktop portal posts input but reports none back, so only an explicit stop would interrupt it |
 | Esc twice | XInput2 raw events; XTest input is tagged as the agent's | GlobalShortcuts portal stop shortcut (default Super+Esc), stops everything at once; counts only when the compositor reports the keys it bound |
 | Stop on any desktop | `freefall-linux stop`, or `kill -USR1 <pid>` | same |
 
@@ -112,11 +128,13 @@ to pick (`waiting for your desktop's share picker: pick the screen to
 share ...`, or, when it sends a saved choice, what to pick if the picker
 opens anyway), and when nobody answers in time it
 closes the request and stops with `nobody answered the desktop's share
-picker within 60 s`, without opening the picker again. Drive mode on
-Wayland needs the portal's RemoteDesktop interface; on a desktop whose
-portal has none (xdg-desktop-portal-hyprland) the client says so before any
-picker opens, and dry-run, guide and background (with `--private`) still
-work there.
+picker within 60 s`, without opening the picker again. Drive mode is refused on
+Wayland before any picker opens: the portals hand over no report of the user's
+own pointer or keys, so the stop shortcut, the stop file and SIGUSR1 would be
+the only stops and reaching for the mouse would leave the agent driving. On X11
+Drive needs the XInput2 raw-event monitor and is refused when it did not start,
+naming the X server's own reason. dry-run, guide and background (with
+`--private`) still work on both.
 The screen-share dialog is remembered (public #2608): Freefall asks the
 portal to keep the choice until revoked (`persist_mode` 2, on SelectSources
 for a screencast, on SelectDevices for screencast plus remote desktop) and
@@ -171,8 +189,9 @@ What has run where:
 - Real Wayland, reported by the contributors of the first-frame fix (#967)
   on their branches: Hyprland 0.56.2 with PipeWire 1.6.8 (Arch/Omarchy),
   full-screen and window capture against a loopback stub; GNOME (Ubuntu), a
-  full-screen dry run against the brain with the fake model. KDE, wlroots
-  and the RemoteDesktop portal still need live runs.
+  full-screen dry run against the brain with the fake model. KDE and wlroots
+  still need live runs; the RemoteDesktop portal is no longer reached, since
+  Drive is refused on Wayland.
 - Wayland Private mode: requires the portal to report a window `source_type`
   (ScreenCast v3+); streams with a monitor or omitted `source_type` are refused.
   No frame of the picked window is sent until it is drawn: frames that are all

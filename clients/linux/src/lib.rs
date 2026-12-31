@@ -11,8 +11,9 @@
 //! - Wayland ([`portal_dbus`]): the ScreenCast portal (monitor source for full
 //!   screen, window source for Private mode) with frames from PipeWire
 //!   (`pipewire` feature); the user's choice is remembered with a restore
-//!   token ([`restore`]); drive-mode input through the RemoteDesktop portal;
-//!   the GlobalShortcuts portal binds a stop shortcut that stops everything.
+//!   token ([`restore`]); Drive is refused here ([`drive_gate`]): the
+//!   RemoteDesktop portal posts input but reports none back, so the
+//!   GlobalShortcuts portal (an explicit stop shortcut) is all the user has.
 //! - A stop on any desktop ([`stopfile`]): `freefall-linux stop` or SIGUSR1,
 //!   for desktops that bind no stop shortcut (GNOME without an app id or
 //!   before 48, Hyprland).
@@ -26,7 +27,8 @@
 //! `platform: "linux"` in session.create comes from the client name (core
 //! `platform_of`). User input reaches the session through the core runner's
 //! `RunHooks.user_events`; acting modes are refused without a working stop
-//! monitor.
+//! monitor, and Drive additionally where no monitor reports the user's own
+//! pointer and keys ([`drive_gate`]).
 //!
 //! Everything OS-specific is behind `cfg(target_os = "linux")`; the rules
 //! (pixels, ownership, paint tracking, the AT-SPI walk, key maps, event
@@ -66,6 +68,7 @@ use freefall_client_core::protocol::Mode;
 use freefall_client_core::runner::{self, Args, FAKE_TARGET, RunHooks, WindowChanged};
 use freefall_client_core::session::UserMonitor;
 
+use crate::display::DisplayServer;
 use crate::monitor::{ChannelMonitor, StopMethods};
 
 pub const CLIENT_NAME: &str = concat!(
@@ -116,6 +119,39 @@ pub fn require_monitor(mode: Mode, monitor: Option<ChannelMonitor>) -> Result<Ch
             mode.as_str()
         )),
     }
+}
+
+const DRIVE_NEEDS_TAKEOVER: &str = "nothing but an explicit stop interrupts the agent, and reaching for \
+    the mouse would leave Drive running";
+
+/// Drive posts real pointer and keyboard input, so the user's own hands have
+/// to be able to interrupt it: a move, a press or a key from the monitor makes
+/// the session NACK what is in flight and let go of what it holds
+/// (`Client::on_user_event`, `Input::release_all`). An explicit stop is not
+/// that — a bound shortcut, `freefall-linux stop` and SIGUSR1 all ask the user
+/// for a key or a shell.
+///
+/// `physical_input`: a monitor of the user's pointer and keys started. On X11
+/// that is the XInput2 raw-event monitor (`x11::start_monitor`), so Drive is
+/// refused when it did not start even though the stop file works. On Wayland a
+/// client cannot see global input and the portals report none, so Drive is
+/// refused there until a takeover path exists; the other modes keep working.
+pub fn drive_gate(mode: Mode, server: DisplayServer, physical_input: bool) -> Result<(), String> {
+    if mode != Mode::Drive || physical_input {
+        return Ok(());
+    }
+    Err(match server {
+        DisplayServer::Wayland => format!(
+            "drive is refused on Wayland: no Wayland monitor reports the user's own pointer or keys, so \
+             the stop shortcut, `freefall-linux stop` and SIGUSR1 are the only stops — {DRIVE_NEEDS_TAKEOVER}. \
+             dry-run, guide and background (with --private) run here"
+        ),
+        DisplayServer::X11 => format!(
+            "drive needs the XInput2 raw-event monitor: {DRIVE_NEEDS_TAKEOVER}. dry-run, guide and \
+             background (with --private) run without it"
+        ),
+        DisplayServer::None => "no graphical session".into(),
+    })
 }
 
 /// Start the stop that needs nothing from the desktop (`stopfile`): the
@@ -344,7 +380,12 @@ mod linux {
     }
 
     pub fn build(mode: Mode, private: Option<&str>) -> Result<Real, String> {
-        let server = display::detect(&|k| std::env::var(k).ok());
+        build_on(display::detect(&|k| std::env::var(k).ok()), mode, private)
+    }
+
+    /// [`build`] for one display server, split out so a test can ask what
+    /// Wayland does with Drive on a machine that runs no Wayland session.
+    pub fn build_on(server: DisplayServer, mode: Mode, private: Option<&str>) -> Result<Real, String> {
         let probe = ProcProbe;
         let (keys_monitor, tx) = ChannelMonitor::new();
         let mut stops = StopMethods::default();
@@ -372,18 +413,30 @@ mod linux {
                 };
                 let capture = x11::SharedCapture::new(x11::X11Capture::new(x, target)?);
                 let window_changed = target.is_some().then(|| capture.watch());
+                // Drive is refused before an input backend exists: a run the
+                // user cannot interrupt by hand must never post a click.
+                let esc = match x11::start_monitor(tx) {
+                    Ok(()) => {
+                        stops.esc_twice = true;
+                        monitors.push(keys_monitor);
+                        None
+                    }
+                    Err(err) => {
+                        stops.missing.push(format!("Esc twice: {err}"));
+                        Some(err)
+                    }
+                };
+                if let Err(why) = drive_gate(mode, DisplayServer::X11, esc.is_none()) {
+                    return Err(match esc {
+                        Some(err) => with_cause(why, Some(err)),
+                        None => why,
+                    });
+                }
                 let input: Box<dyn Input> = if mode == Mode::Drive {
                     Box::new(x11::XTestInput::new(x11::X11::connect()?)?)
                 } else {
                     Box::new(input::ElementsOnly)
                 };
-                match x11::start_monitor(tx) {
-                    Ok(()) => {
-                        stops.esc_twice = true;
-                        monitors.push(keys_monitor);
-                    }
-                    Err(err) => stops.missing.push(format!("Esc twice: {err}")),
-                }
                 add_stop_file(stopfile::default_path(), true, &mut stops, &mut monitors);
                 let (monitor, monitor_error) = joined(monitors, &stops);
                 Ok(Real {
@@ -401,6 +454,9 @@ mod linux {
                 })
             }
             DisplayServer::Wayland => {
+                // Refused here, before the portal is reached: a Drive run the
+                // user cannot interrupt by hand never opens a share picker.
+                drive_gate(mode, DisplayServer::Wayland, false)?;
                 let target = match (private, atspi.as_mut()) {
                     (Some(name), Some(a)) => Some(target::resolve_waiting(name, REGISTER_WAIT, REGISTER_POLL, || {
                         atspi_candidates(a, &probe)
@@ -584,6 +640,57 @@ mod tests {
         assert!(poll().is_empty());
         #[cfg(not(target_os = "linux"))]
         assert!(real_backends(Mode::DryRun, None).err().unwrap().contains("Linux only"));
+    }
+
+    /// Drive on Wayland: every stop there is explicit (a bound shortcut, the
+    /// stop file, SIGUSR1), so `--drive-consent` alone must not start it.
+    #[test]
+    fn drive_is_refused_on_wayland_even_with_consent() {
+        let a = runner::parse_args(&s(&["--fake", "--mode", "drive", "--drive-consent"])).unwrap();
+        assert_eq!(a.mode, Mode::Drive, "--drive-consent is given");
+        // The Wayland branch passes false: `start_shortcut_monitor` reports a
+        // shortcut activation (`Signal::Stop`), never the user's pointer or keys.
+        let why = drive_gate(a.mode, DisplayServer::Wayland, false).unwrap_err();
+        assert!(
+            why.contains("drive is refused on Wayland")
+                && why.contains("stop shortcut")
+                && why.contains("leave Drive running"),
+            "{why}"
+        );
+        for m in [Mode::DryRun, Mode::Guide, Mode::Background] {
+            assert!(
+                drive_gate(m, DisplayServer::Wayland, false).is_ok(),
+                "{m:?} runs on Wayland"
+            );
+        }
+    }
+
+    /// Drive on X11 when XInput2 did not start: the stop file and SIGUSR1 are
+    /// left, and a hand reaching for the mouse triggers neither.
+    #[test]
+    fn drive_is_refused_on_x11_when_xinput2_did_not_start() {
+        let a = runner::parse_args(&s(&["--fake", "--mode", "drive", "--drive-consent"])).unwrap();
+        // The X11 branch passes `esc.is_none()`: the flag that sets
+        // `stops.esc_twice` is the same one that admits Drive.
+        let why = drive_gate(a.mode, DisplayServer::X11, false).unwrap_err();
+        assert!(why.contains("XInput2") && why.contains("leave Drive running"), "{why}");
+        assert!(
+            drive_gate(Mode::Drive, DisplayServer::X11, true).is_ok(),
+            "the monitor is what admits it"
+        );
+        assert!(drive_gate(Mode::Background, DisplayServer::X11, false).is_ok());
+    }
+
+    /// The Wayland refusal happens before the portal is reached, so a refused
+    /// run opens no share picker even where no portal runs.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn drive_on_wayland_is_refused_before_the_portal_is_asked() {
+        let err = match linux::build_on(DisplayServer::Wayland, Mode::Drive, None) {
+            Ok(_) => panic!("Drive started on Wayland, where nothing reports the user's input"),
+            Err(err) => err,
+        };
+        assert!(err.contains("drive is refused on Wayland"), "{err}");
     }
 
     use freefall_client_core::Client;

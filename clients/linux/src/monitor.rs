@@ -8,7 +8,8 @@
 //!
 //! Wayland: a client can not see global keys. The GlobalShortcuts portal
 //! binds a stop shortcut the user confirms in the compositor; any activation
-//! stops everything at once.
+//! stops everything at once. That is an explicit stop and nothing else, which
+//! is why Drive is refused on Wayland (`crate::drive_gate`).
 //!
 //! Both: the stop file and SIGUSR1 (`stopfile`), which need nothing from
 //! the desktop, run next to those and alone where they did not start.

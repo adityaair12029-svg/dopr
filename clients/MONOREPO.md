@@ -113,7 +113,8 @@ real Linux, see `clients/README.md`):
    then `atspi::to_ax`.
 3. Act without the pointer: Action, EditableText, Component.GrabFocus.
 4. Wayland: the ScreenCast portal (monitor or window source) with PipeWire,
-   and the RemoteDesktop portal for drive mode.
+   and the RemoteDesktop portal, which no run reaches: Drive is refused on
+   Wayland because no portal reports the user's own input (`clients/README.md`).
 5. Esc twice: XInput2 on X11, the GlobalShortcuts portal on Wayland.
 6. An end-to-end test with Xvfb, at-spi2-core and a GTK fixture app, then an
    AppImage with the brain.
