@@ -73,6 +73,17 @@ pub enum TypedCheck {
     Unverified(&'static str),
 }
 
+/// Result of [`Input::open`], copied into the command's `observed` object.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenOutcome {
+    /// `observed.via` (for example `"shell"` or `"noop"`).
+    pub via: &'static str,
+    /// `observed.open`: `"app"`, `"folder"`, `"url"`, or `"draft"`, when known.
+    pub kind: Option<&'static str>,
+    /// `observed.opened_app`: Drive-mode display name of the opened app only.
+    pub opened_app: Option<String>,
+}
+
 pub trait Input {
     /// `input_backend` in session.create.
     fn name(&self) -> &'static str;
@@ -123,6 +134,19 @@ pub trait Input {
     /// newer frame and plans again. Default: no check.
     fn check_frame(&mut self, _seq: u32, _events: &[PlannedEvent]) -> Result<(), String> {
         Ok(())
+    }
+    /// Open or focus an app, folder, or validated link (`open "Notepad"`).
+    /// `private_target` is `Some` in Private mode (fail closed: never leave
+    /// that app); Background mode must not steal foreground focus. Returns
+    /// `None` when this backend has no launcher (Private mode then answers
+    /// `already-open` while the bound app is shown, and full-screen refuses).
+    fn open(
+        &mut self,
+        _target: &str,
+        _mode: Mode,
+        _private_target: Option<TargetBinding>,
+    ) -> Option<Result<OpenOutcome, String>> {
+        None
     }
 }
 

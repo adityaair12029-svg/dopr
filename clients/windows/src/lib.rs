@@ -28,6 +28,7 @@ pub mod hooks;
 pub mod keys;
 pub mod launch;
 pub mod layout;
+pub mod open_target;
 pub mod uia;
 pub mod winlist;
 
