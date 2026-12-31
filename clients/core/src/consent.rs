@@ -339,6 +339,7 @@ mod tests {
             stt: Some("off".into()),
             voice_local: Some(false),
             screen_local,
+            handsfree: None,
             owner_proof: None,
         };
         let none = |_: &str| None;

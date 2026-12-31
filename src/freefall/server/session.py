@@ -18,7 +18,8 @@ from .. import __version__, draw, instant
 from ..app_notes import AppNotes
 from ..audio import local_speech
 from ..audio.local_speech import LocalSpeechError, is_local, voice_stays_local
-from ..audio.utterance import clean_transcript, heard_speech, is_stop
+from ..audio.utterance import clean_transcript, heard_speech, is_hesitation, is_stop
+from ..audio.vad import EnergyVAD
 from ..brain.prompt import BACKGROUND_HINT
 from ..commands import PIXELS
 from ..config import read_back_flags, split_spec
@@ -28,6 +29,7 @@ from ..clock import SessionClock
 from ..commands import MAX_TYPE_CHARS, quote
 from ..decide import Question, get_decider
 from ..decide import failure as decider_failure
+from ..decide.local import direct_request
 from ..providers import get_provider
 from ..redact import describe_error, error_text, redact, redact_value
 from ..safety.acting import AgentActing, LockUnavailable
@@ -488,6 +490,8 @@ SHUTDOWN_CLOSE_WAIT_S = 0.5
 
 # Longest push to talk transcribed (24 kHz PCM16 in the buffer); also DeepSeek's cap.
 MAX_TALK_S = 120
+MAX_WAITING_PHRASES = 3
+SPEECH_QUEUE_FULL = "Three spoken requests are waiting. Please repeat the last one after they finish."
 
 
 # A push-to-talk recording cut off after its first word (public #3439).
@@ -527,6 +531,12 @@ class Session:
         self.sent_cmd_id = None  # the last cmd_id sent in computer.commands (dispatch.py)
         self.pending = {}
         self.audio = bytearray()
+        self.handsfree_vad = None
+        self.spoken_queue = []
+        self.spoken_warning = None
+        self.spoken_worker = None
+        self.waiting_phrases = []
+        self.phrase_worker = None
         # Push to talk ran past MAX_TALK_S: the rest is dropped and input.audio.end says so.
         self.audio_overflow = False
         self.job = None
@@ -856,6 +866,7 @@ class Session:
             # The app says that only the voice goes to a company when its
             # brain reports this (public #2045).
             screen_local=egress.screen_stays_local(self.cfg),
+            **({"handsfree": True} if "audio.handsfree" in self.capabilities else {}),
             **({"routines": True} if "routines" in self.capabilities else {}),
             **({"drive_ask": True} if "drive.ask" in self.capabilities else {}),
             **({"target_switch": True} if "target.switch" in self.capabilities else {}),
@@ -950,6 +961,9 @@ class Session:
             if len(payload) % 2:
                 self.drop_audio()
                 raise ValueError("invalid PCM16")
+            if self.handsfree_vad is not None:
+                self.handsfree_audio(payload)
+                return
             if self.audio_overflow:
                 return  # past the cap: dropped until input.audio.end, which says so
             if len(self.audio) + len(payload) > 24000 * 2 * MAX_TALK_S:
@@ -1029,6 +1043,73 @@ class Session:
 
     def guard_tripped(self):
         return self.frame_guard is not None and bool(self.frame_guard.tripped)
+
+    def handsfree_audio(self, pcm):
+        # The Mac normally sends 40 ms. Bound each VAD update for other callers too.
+        for offset in range(0, len(pcm), 1920):
+            for event in self.handsfree_vad.feed(pcm[offset : offset + 1920], emit_speech=False):
+                if event.kind == "overlong":
+                    self.spoken_warning = "That request was too long. Pause, then say it in shorter parts."
+                elif event.kind != "end":
+                    continue
+                elif len(self.spoken_queue) < MAX_WAITING_PHRASES:
+                    self.spoken_queue.append((event.pcm, _point(self.state.get("pointer"))))
+                else:
+                    self.spoken_warning = SPEECH_QUEUE_FULL
+                if self.spoken_worker is None or self.spoken_worker.done():
+                    self.spoken_worker = asyncio.create_task(self.run_spoken_queue())
+
+    async def run_spoken_queue(self):
+        while self.spoken_worker is asyncio.current_task():
+            if self.spoken_warning:
+                message, self.spoken_warning = self.spoken_warning, None
+                await self.emit("error", code="audio", message=message)
+            elif self.spoken_queue:
+                pcm, pointer = self.spoken_queue.pop(0)
+                await self.listen(pcm, handsfree=True, pointer=pointer)
+            else:
+                return
+
+    async def clear_handsfree(self, enabled=False):
+        # Switching off drops buffered speech, queued requests and a recognition
+        # still in flight. A task already dispatched has its own stop control.
+        self.handsfree_vad = (
+            EnergyVAD(rate=24000, hangover_ms=520, max_utterance_s=MAX_TALK_S, discard_overlong=True)
+            if enabled
+            else None
+        )
+        self.spoken_queue.clear()
+        self.waiting_phrases.clear()
+        self.spoken_warning = None
+        workers = [
+            w for w in (self.spoken_worker, self.phrase_worker) if w and w != asyncio.current_task() and not w.done()
+        ]
+        self.spoken_worker = self.phrase_worker = None
+        for worker in workers:
+            worker.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
+
+    async def run_waiting_phrases(self):
+        # Dispatch in speaking order without blocking recognition of a later "stop".
+        while self.waiting_phrases:
+            if self.job and not self.job.done():
+                # Cancelling this worker on mic-off leaves an already issued command alone.
+                await asyncio.wait({self.job})
+            else:
+                text, self.request_pointer = self.waiting_phrases.pop(0)
+                await self.start_spoken(text)
+
+    async def start_spoken(self, text):
+        """A hands-free request that waited for the task before it. It starts
+        outside listen(), so it reports its own failure the same way."""
+        try:
+            if not self.guard_tripped():
+                await self.start(text, user=True)
+        except MissingKey as exc:
+            self.last_error = str(exc)
+            await self.emit("error", code="missing_key", message=str(exc))
+        except Exception as exc:
+            await self.audio_error("Speech recognized. Task did not start.", describe_error(exc))
 
     def drop_audio(self):
         """Discard the push to talk recording so far, and its early transcription."""
@@ -1111,7 +1192,7 @@ class Session:
         tags dropped, a stop word stops, anything else is the user's task)."""
         await self.listen(b"", transcript=text)
 
-    async def listen(self, pcm, early=None, transcript: str | None = None):
+    async def listen(self, pcm, early=None, transcript: str | None = None, *, handsfree=False, pointer=None):
         try:
             failure = None
             text = transcript
@@ -1150,6 +1231,23 @@ class Session:
                 # and a Drive answer above still count.
                 await self.emit("error", code="audio", message=LIVE_HEARS_NOW)
                 return
+            if handsfree:
+                if is_hesitation(text):
+                    return
+                # Check locally before queuing or creating a task: background
+                # conversation must not reach the planner or task history.
+                if not direct_request(text) and self.instant_request(text) is None:
+                    log("Floating mic: Ignored background speech")
+                    return
+                if self.waiting_phrases or (self.job and not self.job.done()):
+                    if len(self.waiting_phrases) >= MAX_WAITING_PHRASES:
+                        await self.emit("error", code="audio", message=SPEECH_QUEUE_FULL)
+                        return
+                    self.waiting_phrases.append((text, pointer))
+                    if self.phrase_worker is None or self.phrase_worker.done():
+                        self.phrase_worker = asyncio.create_task(self.run_waiting_phrases())
+                    return
+                self.request_pointer = pointer
             if not self.guard_tripped():
                 await self.start(text, user=True)  # spoken by the user
         except MissingSTTKey as exc:
@@ -1161,7 +1259,7 @@ class Session:
                 ),
                 f"No key for {exc.vendor_label} speech to text. Add it in Settings > Models, or pick "
                 "a speech model on this Mac in Settings > Voice. You can still type.",
-                fallback=True,
+                fallback=not handsfree,
             )
         except SpeechOff:
             # public #1220: a local planner sends no voice to a hosted service.
@@ -1170,7 +1268,7 @@ class Session:
                 "Your model runs on this computer, so push to talk does not send your voice to a hosted "
                 "speech service. Pick a speech model on this computer in Settings > Voice, or set stt to "
                 "choose one. Nothing was sent. You can still type.",
-                fallback=True,
+                fallback=not handsfree,
             )
         except AudioTooLong as exc:
             # DeepSeek takes 120 s at most: say so instead of failing silently.
@@ -1186,7 +1284,9 @@ class Session:
             # own on-device speech (speech_fallback), as for any refused setting.
             await self.audio_error(exc.short, exc.detail, fallback=True)
         except LocalSpeechError as exc:
-            await self.audio_error(_fit(str(exc), "Speech model not ready. See Settings."), exc.detail, fallback=True)
+            await self.audio_error(
+                _fit(str(exc), "Speech model not ready. See Settings."), exc.detail, fallback=not handsfree
+            )
         except MissingKey as exc:
             # Speech was recognized; the model has no key. Same code and words
             # as a typed request, so the app can send the user to Settings.
@@ -1196,7 +1296,7 @@ class Session:
             await self.audio_error(
                 failure or _transcription_error(self.cfg.stt, exc),
                 describe_error(exc),
-                fallback=failure is None,  # only when transcription itself failed
+                fallback=failure is None and not handsfree,  # only when transcription itself failed
             )
 
     async def audio_error(self, short: str, detail: str, fallback: bool = False) -> None:
@@ -1253,6 +1353,18 @@ class Session:
                 # Readers wake on a push; this frame may only match now that
                 # its capture time is known (_settle, ring.shows_after).
                 self.ring.notify()
+            case "input.audio.handsfree":
+                on = d.get("on")
+                if type(on) is not bool or "audio.handsfree" not in self.capabilities:
+                    raise ValueError("invalid hands-free microphone request")
+                if on and (self.live is not None or self.transcription and not self.transcription.done()):
+                    await self.emit(
+                        "error", code="handsfree", message="Finish the current voice request, then turn the mic on."
+                    )
+                    return
+                self.drop_audio()
+                self.audio_overflow = False
+                await self.clear_handsfree(enabled=on)
             case "input.audio.end":
                 if self.audio_overflow:
                     self.audio_overflow = False
@@ -1710,6 +1822,21 @@ class Session:
             raise DryRunOnly()
         return self.brain(provider, decider, planning=True, model=model)
 
+    def instant_request(self, text):
+        # Browser shortcuts need the app input goes to: the target, else
+        # the app the client reports in front (None when it does not say).
+        front = self.state.get("frontmost_app")
+        app = self.target_app or (front if isinstance(front, str) else None)
+        return instant.match(
+            text,
+            last_scroll=self.last_scroll,
+            now=self.clock.now(),
+            platform=self.platform,
+            app=app,
+            # Only the Mac client opens a "~/" path.
+            home=Path.home() if resolve_platform(self.platform) == "macos" else None,
+        )
+
     async def start(self, text, mode=None, provider=None, decider=None, key=None, user=False, carry=None, typed=False):
         """user=True only for tasks the user started in the app (typed, spoken,
         re-activated user task): their origin is "user" and the app may
@@ -1755,19 +1882,7 @@ class Session:
         # A task re-activated from the list or sent to a named provider is
         # always planned by the model.
         if routine is None and key is None and provider is None:
-            # Browser shortcuts need the app input goes to: the target, else
-            # the app the client reports in front (None when it does not say).
-            front = self.state.get("frontmost_app")
-            app = self.target_app or (front if isinstance(front, str) else None)
-            intent = instant.match(
-                text,
-                last_scroll=self.last_scroll,
-                now=self.clock.now(),
-                platform=self.platform,
-                app=app,
-                # Only the Mac client opens a "~/" path.
-                home=Path.home() if resolve_platform(self.platform) == "macos" else None,
-            )
+            intent = self.instant_request(text)
             if intent is None and (name := instant.button_name(text)) is not None:
                 # "press Save": the one control of that name, else the planner as before.
                 intent = self.named_press(name)
@@ -2784,6 +2899,9 @@ class Session:
     async def _live_connect(self, provider, speak):
         from ..live import LiveAgent, ProviderGrounder, Resolver, fallbacks, make_backend
 
+        if self.handsfree_vad is not None:
+            await self.emit("live.state", on=False, error="Turn off the floating mic before starting Live.")
+            return
         cfg = self.cfg
         if provider is not None and not isinstance(provider, str):
             raise ValueError("invalid live provider")
@@ -3090,6 +3208,7 @@ class Session:
             # Cancel all before waiting so the planner cannot send another
             # command while the speech recognizer closes, and a Live batch
             # has let go of the turn before the next request is accepted.
+            await self.clear_handsfree(enabled=self.handsfree_vad is not None and notify)
             waits = [asyncio.gather(*jobs, return_exceptions=True)]
             if tools:
                 # A cancelled Live tool lets go of the turn first, then sends
