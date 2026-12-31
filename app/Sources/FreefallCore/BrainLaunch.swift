@@ -47,7 +47,7 @@ public enum BrainLaunch {
 
     public static let providers: [Provider] = [
         Provider(name: "OpenRouter", vendor: "openrouter", keyAccount: "OPENROUTER_API_KEY",
-                 defaultModel: "openai/gpt-6.1-terra", keyHint: L10n.text("One key for many models: openrouter.ai/keys")),
+                 defaultModel: "openai/gpt-6.1-terra", keyHint: "One key for many models: openrouter.ai/keys"),
         Provider(name: "OpenAI", vendor: "openai", keyAccount: "OPENAI_API_KEY",
                  defaultModel: "gpt-6.1-terra", keyHint: "platform.openai.com/api-keys"),
         Provider(name: "Anthropic", vendor: "anthropic", keyAccount: "ANTHROPIC_API_KEY",
@@ -57,11 +57,11 @@ public enum BrainLaunch {
         Provider(name: "DeepSeek", vendor: "deepseek", keyAccount: "DEEPSEEK_API_KEY",
                  defaultModel: "deepseek-flash", keyHint: "platform.deepseek.com/api_keys"),
         Provider(name: "Local", vendor: "ollama", keyAccount: nil,
-                 defaultModel: "qwen3-vl:4b-instruct", keyHint: L10n.text("Runs on this Mac with Ollama, no key needed")),
+                 defaultModel: "qwen3-vl:4b-instruct", keyHint: "Runs on this Mac with Ollama, no key needed"),
         Provider(name: ChatGPTPlan.providerName, vendor: "chatgpt", keyAccount: nil,
-                 defaultModel: "default", keyHint: L10n.text("Uses your own Codex CLI (codex login), no API key")),
+                 defaultModel: "default", keyHint: "Uses your own Codex CLI (codex login), no API key"),
         Provider(name: "Demo", vendor: "fake", keyAccount: nil,
-                 defaultModel: "demo", keyHint: L10n.text("A scripted model for a first look: no key, no network")),
+                 defaultModel: "demo", keyHint: "A scripted model for a first look: no key, no network"),
     ]
 
     /// Every Keychain account the app can store (Settings > Models > API keys).
@@ -147,23 +147,23 @@ public enum BrainLaunch {
     /// What the app says when another program holds the port of the brain it
     /// would start. That program gets no session.
     public static func foreignListenerNote(url: String) -> String {
-        let place = localEndpoint(url).map { L10n.text("port \($0.port)") } ?? L10n.text("the brain's port")
-        return L10n.text("A Freefall brain this app did not start is using \(place), so Freefall did not connect to it. ")
-            + L10n.text("Quit that brain, or to use a brain you started yourself, turn off Start the brain automatically ")
-            + L10n.text("in Settings > Brain.")
+        let place = localEndpoint(url).map { "port \($0.port)" } ?? "the brain's port"
+        return "A Freefall brain this app did not start is using \(place), so Freefall did not connect to it. "
+            + "Quit that brain, or to use a brain you started yourself, turn off Start the brain automatically "
+            + "in Settings > Brain."
     }
 
     /// The brain URL's port and the next `count` are all held by other programs.
     public static func portsTakenMessage(port: Int, count: Int) -> String {
-        L10n.text("Port \(port) and the next \(count) are used by other programs (not a Freefall brain), so Freefall's brain ")
-            + L10n.text("could not start. Quit one of them (to see which: lsof -nP -iTCP:\(port) -sTCP:LISTEN), ")
-            + L10n.text("or set another port in Settings > Brain.")
+        "Port \(port) and the next \(count) are used by other programs (not a Freefall brain), so Freefall's brain "
+            + "could not start. Quit one of them (to see which: lsof -nP -iTCP:\(port) -sTCP:LISTEN), "
+            + "or set another port in Settings > Brain."
     }
 
     /// What the app says when auto-start is on but the brain it started is
     /// not there to prove itself; it opens no session then.
-    public static let ownBrainMissingNote = L10n.text("The brain Freefall started is not running, so Freefall did not connect. Retry, ")
-        + L10n.text("or to use a brain you started yourself, turn off Start the brain automatically in Settings > Brain.")
+    public static let ownBrainMissingNote = "The brain Freefall started is not running, so Freefall did not connect. Retry, "
+        + "or to use a brain you started yourself, turn off Start the brain automatically in Settings > Brain."
 
     /// The brain's 1008 close when it refuses Drive from a client that did not
     /// start it (`server/session.py` `DRIVE_REFUSED`): a brain started by hand
@@ -205,9 +205,9 @@ public enum BrainLaunch {
         let p = provider(named: name)
         let url = URLComponents(string: brainURL.trimmingCharacters(in: .whitespacesAndNewlines))?.url
         var note = url.flatMap(remoteNote).map { $0 + " " } ?? ""
-        note += L10n.text("Using the brain already running at \(url.map(displayURL) ?? L10n.text("the address in Settings > Brain")).")
+        note += "Using the brain already running at \(url.map(displayURL) ?? "the address in Settings > Brain")."
         if let account = p.keyAccount, keySaved {
-            note += L10n.text(" Your \(p.name) key is saved in Freefall, but this brain was started outside the app and uses its own environment (\(account)).")
+            note += " Your \(p.name) key is saved in Freefall, but this brain was started outside the app and uses its own environment (\(account))."
         }
         return note
     }
@@ -300,11 +300,16 @@ public enum BrainLaunch {
 
     /// What to run once before the Local model works: the exact `ollama pull`
     /// for the model that will be used (the default when the field is empty).
-    /// Freefall never downloads it, so the onboarding names the command.
+    /// Freefall never downloads it, so the onboarding names the command. A
+    /// cloud tag is not on this Mac, and the hint says where it runs.
     public static func localPullHint(model: String) -> String {
         let m = model.trimmingCharacters(in: .whitespacesAndNewlines)
         let local = provider(named: "Local")
         let name = m.isEmpty ? local.defaultModel : m
+        if Disclosure.isOllamaCloud(name) {
+            // A cloud tag: Ollama on this Mac passes the requests on to its own servers.
+            return L10n.text("Ollama's cloud: \(name) runs on Ollama's servers, not on this Mac, so your screen goes there. Install Ollama and sign in to it, then run ollama pull \(name) once in Terminal.")
+        }
         let size = name == local.defaultModel ? L10n.text(" (a 3.3 GB download)") : ""
         return L10n.text("Ollama on this Mac. No key, no cloud. Install Ollama, then run ollama pull \(name) once in ")
             + L10n.text("Terminal\(size). Freefall never downloads it for you.")
@@ -413,13 +418,13 @@ public enum BrainLaunch {
     public static func refusal(_ check: URLCheck) -> String? {
         switch check {
         case .ok: return nil
-        case .invalid: return L10n.text("Enter a valid ws:// or wss:// address in Settings > Brain.")
+        case .invalid: return "Enter a valid ws:// or wss:// address in Settings > Brain."
         case .plainLANNotAllowed(let host):
-            return L10n.text("Plain ws:// sends your screen unencrypted. To use the brain at \(host) on your network, ")
-                + L10n.text("allow it in Settings > Brain, or use wss://.")
+            return "Plain ws:// sends your screen unencrypted. To use the brain at \(host) on your network, "
+                + "allow it in Settings > Brain, or use wss://."
         case .plainRemote:
-            return L10n.text("Plain ws:// works only for this Mac or a local network address you allow. ")
-                + L10n.text("Use wss:// for a brain on another machine.")
+            return "Plain ws:// works only for this Mac or a local network address you allow. "
+                + "Use wss:// for a brain on another machine."
         }
     }
 
@@ -427,12 +432,12 @@ public enum BrainLaunch {
     /// name, password, query (where tokens and keys usually go) and fragment
     /// are dropped.
     public static func displayURL(_ url: URL) -> String {
-        guard var c = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return L10n.text("the brain") }
+        guard var c = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return "the brain" }
         c.user = nil
         c.password = nil
         c.query = nil
         c.fragment = nil
-        return c.string ?? L10n.text("the brain")
+        return c.string ?? "the brain"
     }
 
     /// A visible note when frames leave this Mac; nil for loopback.
@@ -443,9 +448,9 @@ public enum BrainLaunch {
         case .loopback:
             return nil
         case .lan:
-            return L10n.text("Your screen frames go to another machine on your network (\(place)).")
+            return "Your screen frames go to another machine on your network (\(place))."
         case .remote:
-            return L10n.text("Your screen frames go to another machine (\(place)).")
+            return "Your screen frames go to another machine (\(place))."
         }
     }
 
@@ -540,9 +545,9 @@ public enum BrainLaunch {
 
         /// Shown in Settings > Voice; English names, codes as Whisper takes them.
         public static let languages: [(code: String, name: String)] = [
-            ("", L10n.text("Detect automatically")), ("en", L10n.text("English")), ("es", L10n.text("Spanish")), ("fr", L10n.text("French")),
-            ("de", L10n.text("German")), ("pt", L10n.text("Portuguese (Brazil)")), ("ar", L10n.text("Arabic")), ("hi", L10n.text("Hindi")),
-            ("zh", L10n.text("Chinese")), ("ja", L10n.text("Japanese")), ("ko", L10n.text("Korean")), ("ru", L10n.text("Russian")),
+            ("", "Detect automatically"), ("en", "English"), ("es", "Spanish"), ("fr", "French"),
+            ("de", "German"), ("pt", "Portuguese (Brazil)"), ("ar", "Arabic"), ("hi", "Hindi"),
+            ("zh", "Chinese"), ("ja", "Japanese"), ("ko", "Korean"), ("ru", "Russian"),
         ]
 
         /// Extra `serve` arguments. Only known codes pass, so a stored value
@@ -613,7 +618,7 @@ public enum BrainLaunch {
     }
 
     public static let notInstalledMessage =
-        L10n.text("Freefall could not find its brain. In the Freefall folder, run: make app")
+        "Freefall could not find its brain. In the Freefall folder, run: make app"
 
     /// Turn the tail of the brain's log into one plain sentence. `bundled`:
     /// the brain shipped inside the app, so the fix is a fresh download, not
@@ -622,24 +627,24 @@ public enum BrainLaunch {
         let t = logTail
         if bundled && (t.contains("No module named") || t.contains("ModuleNotFoundError")
             || t.contains("Library not loaded") || t.contains("code signature")) {
-            return L10n.text("Freefall's built-in brain is damaged. Download Freefall again and replace the app.")
+            return "Freefall's built-in brain is damaged. Download Freefall again and replace the app."
         }
         if t.contains("No module named") || t.contains("ModuleNotFoundError") {
-            return L10n.text("The brain's Python setup is incomplete. In the Freefall folder, run: make app")
+            return "The brain's Python setup is incomplete. In the Freefall folder, run: make app"
         }
         if t.contains("already in use") || t.contains("Address already in use") || t.contains("Errno 48") {
-            return L10n.text("Port \(port) is taken by another program. Quit it, or change the brain URL in Settings.")
+            return "Port \(port) is taken by another program. Quit it, or change the brain URL in Settings."
         }
         if t.contains("must be private") {
-            return L10n.text("The folder ~/.freefall is shared with other users. Run: chmod 700 ~/.freefall")
+            return "The folder ~/.freefall is shared with other users. Run: chmod 700 ~/.freefall"
         }
         if t.contains("requires a different Python") || t.contains("SyntaxError") {
-            return L10n.text("The brain needs Python 3.11 or newer. Run: make app")
+            return "The brain needs Python 3.11 or newer. Run: make app"
         }
         let last = t.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.last { !$0.isEmpty }
         if let last, !last.isEmpty {
-            return L10n.text("The brain stopped: \(last.prefix(160))")
+            return "The brain stopped: \(last.prefix(160))"
         }
-        return L10n.text("The brain did not start. See ~/Library/Logs/Freefall/brain.log")
+        return "The brain did not start. See ~/Library/Logs/Freefall/brain.log"
     }
 }
