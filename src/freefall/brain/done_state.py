@@ -676,6 +676,77 @@ def active_page(rows: list[dict]) -> tuple[str, str]:
     return address, _flat(str(title or ""))
 
 
+# With one shared verb ("visit A, then B"), the first press can get a
+# full step_done score. Even the final page alone cannot prove the order.
+_VISITS = re.compile(
+    r'(?:please +)?visit +(?:the +)?"([^"\r\n]+)" +(bookmark|link)'
+    r'(?: *, *| +)(?:and +)?then +(?:visit +)?(?:the +)?"([^"\r\n]+)" +\2'
+    r"([.,] +(?:keep|leave) +(?:it|the (?:second|last|latter)(?: one)?) +(?:displayed|open|visible))?[.!]?",
+    re.I,
+)
+_VISIT_PENDING = "the two named destinations have not been visited in the requested order"
+
+
+def next_visit(brain: loop.Brain, initial: ElementTable | None = None) -> tuple[str, str] | None:
+    """Only claim a visit is missing when the record can account for every action."""
+    task = brain.task or ""
+    m = _VISITS.fullmatch(task.strip())
+    if not m or brain.cfg.dry_run or brain.cfg.guide or not brain.cfg.named_press or brain.elements is None:
+        return None
+    from .. import named_press
+    from ..commands import MAX_LABEL_CHARS, element_name
+    from ..instant import _same_name
+    from . import table_proof
+
+    rec = table_proof.record_for(brain)
+    if not rec.same_task(task) or brain.takeovers != brain._takeovers_at_start or table_proof.risky_task(task):
+        return None
+    start = rec.lines[0].table if rec.lines else initial
+    if start is None or start.truncated:
+        return None
+    labels = [" ".join(m[i].split()) for i in (1, 3)]
+    if any(len(s) > MAX_LABEL_CHARS or not s.isprintable() for s in labels):
+        return None
+    names = [_same_name(s) for s in labels]
+    if not all(names) or names[0] == names[1]:
+        return None
+
+    def control(table: ElementTable, name: str) -> dict | None:
+        hit = named_press.resolve(table, name)
+        if hit.n is None or hit.by_start:
+            return None
+        row = table.elements[hit.n]
+        return row if _same_name(element_name(row)) == name else None
+
+    rows = [control(start, name) for name in names]
+    if not all(rows):
+        return None
+    # A third control cannot substitute for either visit. Dismissing an
+    # overlay after the second visit must not restart the sequence either.
+    seen = 0
+    for line in rec.lines:
+        if line.verb != "el_press" or not line.ok or line.asked or not line.element:
+            return None
+        label = _same_name(element_name(line.element))
+        if not label:
+            return None
+        if label == names[0] and (seen < 2 or m[4]):
+            seen = 1
+        elif label == names[1] and seen == 1:
+            seen = 2
+    if seen == 2:
+        return None
+    # Only give a planning hint for a control still identifiable in the
+    # current app. The completion check itself needs no new element table.
+    if initial is not None and initial is not start:
+        if initial.app != start.app or initial.truncated:
+            return None
+        old, new = rows[seen], control(initial, names[seen])
+        if not old or not new or any(old.get(k) != new.get(k) for k in ("role", "layer")):
+            return None
+    return ("first" if seen == 0 else "second") + " " + m[2], labels[seen]
+
+
 def navigation_reason(brain: loop.Brain) -> str | None:
     from . import table_proof
 
@@ -1245,6 +1316,9 @@ def unconfirmed(brain: loop.Brain) -> str | None:
     when the done stands."""
     if getattr(brain, "unfinished_revision", False):
         return "an earlier revision required by this step did not finish. Check the original and its saved copy"
+    if next_visit(brain):
+        brain._log("done_state", ok=False, why=_VISIT_PENDING)
+        return _VISIT_PENDING
     if why := navigation_reason(brain) or editor_save(brain) or content_result(brain):
         brain._log("done_state", ok=False, why=why)
         brain._refused_why = why
@@ -1313,6 +1387,8 @@ PAGE_FEEDBACK = (
 
 def feedback(why: str) -> str:
     """The note to the planner for a done a rule sent back."""
+    if why == _VISIT_PENDING:
+        return "Check the two visits in order, including the page reached after each press."
     if why == _MAP_UNREAD:
         return "Keep the place card open and check that Maps now offers 2D mode. Repeated clicks may undo the change."
     if why == _LINES_UNREAD:

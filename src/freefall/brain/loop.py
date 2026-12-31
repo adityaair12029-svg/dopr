@@ -2963,6 +2963,7 @@ class Brain:
         # User takeovers that were not ignored: the CLI stops a type line
         # when this changes while it types (Executor.user_event_count).
         self.takeovers = 0
+        self._takeovers_at_start = 0
         self.task_from_partial = False
         self._done_summary: str | None = None
         self._setting_task: bool | None = None  # reset by each run (setting_value)
@@ -9558,8 +9559,18 @@ class Brain:
             if self.app_notes
             else None,
         )
-        context = build_context(**parts)
-        anchor_context = build_context(**{**parts, "feedback": []}) if (reanchoring and parts["feedback"]) else context
+        # A visit is current-turn progress. It must not persist in the
+        # reusable element context after the page or task changes.
+        visit = done_state.next_visit(self, table) if table is not None else None
+        if visit:
+            step, label = visit
+            hint = f"The {step} is next. The control to press is {quote(label)}. Check the page before continuing."
+            context = build_context(**{**parts, "hints": [*parts["hints"], hint]})
+        else:
+            context = build_context(**parts)
+        anchor_context = context
+        if reanchoring and (parts["feedback"] or visit):
+            anchor_context = build_context(**{**parts, "feedback": []})
         # Private hints (the user's memory) and per-app notes reach the model but never the run log.
         logged = build_context(
             **{
@@ -13016,6 +13027,7 @@ class Brain:
         self._commits_allowed = set()
         self._confirmation_refused = False
         table_proof.new_run(self)
+        self._takeovers_at_start = self.takeovers
         self._said0 = len(self.said)  # this run's say and answer lines start here
         self._setting_task: bool | None = None  # setting_value: asked once per run
         self._setting_refusals = 0

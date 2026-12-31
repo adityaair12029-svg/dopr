@@ -395,6 +395,137 @@ def told(provider, call=1):
     return "\n".join(str(m.content) for m in provider.calls[call]["messages"])
 
 
+@pytest.mark.parametrize(
+    "steps, wanted",
+    [
+        (["North guide", "North index"], [1, 2]),
+        (["North index", "North guide", "North index"], [2, 1, 2]),
+        (["North guide", "North map", "North index"], [1, 3, 2]),
+    ],
+)
+def test_one_named_press_does_not_finish_two_ordered_visits(steps, wanted):
+    # The controls stay in the toolbar on both pages. Their shared first
+    # word and a high score on the first page do not prove both visits.
+    controls = table(el(1, "North guide"), el(2, "North index"), el(3, "North map"))
+
+    async def after(brain, cmd):
+        await bump(brain, 0.01)
+
+    script = [f'press "{name}"\n' for name in steps] + ['done "Both visited."\n']
+    brain, provider, sink = make(script, controls, after=after, max_turns=4)
+    brain.cfg.early_done_threshold = 0.8
+    brain.cfg.verify_done = True
+    result = asyncio.run(brain.run('Visit the "North guide" bookmark, then the "North index" bookmark.'))
+
+    assert result.status == "done"
+    assert [n for _, n, _ in sink.sent] == wanted
+    assert 'control to press is "North guide"' in told(provider, 0)
+    current = provider.calls[len(steps) - 1]["messages"]
+    assert 'control to press is "North index"' in current[-1].content
+    assert all("control to press is" not in msg.content for msg in current[:-1])
+    assert "timer's own" not in told(provider, len(steps) - 1)
+
+
+def test_a_written_done_after_only_the_first_visit_goes_back_for_the_second():
+    controls = table(el(1, "North guide"), el(2, "North index"))
+
+    async def after(brain, cmd):
+        await bump(brain, 0.01)
+
+    script = ['press "North guide"\ndone "Visited both."\n', 'press "North index"\ndone "Visited both."\n']
+    brain, _, sink = make(script, controls, after=after)
+    brain.cfg.verify_done = True
+    result = asyncio.run(brain.run('Visit "North guide" link then visit "North index" link.'))
+
+    assert result.status == "done"
+    assert [n for _, n, _ in sink.sent] == [1, 2]
+
+
+@pytest.mark.parametrize(
+    "task",
+    [
+        'Visit the "North guide" bookmark or the "North index" bookmark.',
+        'Visit "North guide" bookmark, then "North index" bookmark if needed.',
+        'Visit "North guide" bookmark then "North guide" bookmark.',
+        'Visit the "North guide" bookmark.',
+        'Visit "North guide" link then "North index" link. Return to the first link.',
+    ],
+)
+def test_one_visit_is_not_refused_for_an_alternative_or_a_single_label(task):
+    async def after(brain, cmd):
+        await bump(brain, 0.01)
+
+    brain, _, sink = make(['press "North guide"\n'], table(el(1, "North guide"), el(2, "North index")), after=after)
+    brain.cfg.early_done_threshold = 0.8
+    result = asyncio.run(brain.run(task))
+    assert result.status == "done"
+    assert [n for _, n, _ in sink.sent] == [1]
+
+
+def test_visit_proof_does_not_infer_an_action_from_an_alias_or_untracked_input():
+    from freefall.brain import done_state, table_proof
+
+    first = el(1, "North guide", help="North index")
+    last = el(2, "North index")
+    controls = table(first, last)
+    brain, _, _ = make([], controls)
+    brain.task = 'Visit "North guide" link and then "North index" link.'
+    rec = table_proof.record_for(brain)
+    line = table_proof.Ran(1, "el_press", ok=True, asked=False, element=first, table=controls)
+    rec.lines.append(line)
+    why = done_state.unconfirmed(brain)
+    assert why and "timer's own" not in done_state.feedback(why)
+    brain.takeovers += 1
+    assert done_state.unconfirmed(brain) is None
+    brain.takeovers = 0
+    line.table = table(first, dict(last, enabled=False))
+    assert done_state.unconfirmed(brain) is None
+    line.table = table(first, last, el(3, "North index"))
+    assert done_state.unconfirmed(brain) is None
+    line.table = controls
+    rec.changed = True
+    assert done_state.unconfirmed(brain) is None
+    rec.changed = False
+    rec.lines.append(table_proof.Ran(2, "click", ok=True, asked=False))
+    assert done_state.unconfirmed(brain) is None
+
+
+def test_a_dismissal_on_the_second_page_does_not_restart_ordered_visits():
+    from freefall.brain import done_state, table_proof
+
+    a, b, dismiss = el(1, "Guide"), el(2, "Index"), el(3, "Dismiss")
+    controls = table(a, b, dismiss)
+    brain, _, _ = make([], controls)
+    brain.task = 'Visit "Guide" link then "Index" link.'
+    rec = table_proof.record_for(brain)
+    for row in (a, b, dismiss):
+        rec.lines.append(table_proof.Ran(1, "el_press", ok=True, asked=False, element=row, table=controls))
+    assert done_state.unconfirmed(brain) is None
+
+
+@pytest.mark.parametrize("change", ["role", "app", "missing", "ambiguous", "renumbered"])
+def test_visit_proof_uses_the_current_controls_for_the_next_hint(change):
+    a, b = el(1, "Guide"), el(2, "Index")
+    now = [a, el(4, "Index")]
+    if change == "role":
+        now[1]["role"] = "AXCheckBox"
+    elif change == "missing":
+        now.pop()
+    elif change == "ambiguous":
+        now.append(el(6, "Index"))
+    replacement = table(*now, tid="t2")
+    if change == "app":
+        replacement.app = "Another application"
+
+    async def after(brain, cmd):
+        await show(brain, replacement, delay=0.01)
+
+    brain, provider, _ = make(['press "Guide"\n', 'say "Which page?"\n'], table(a, b), after=after)
+    asyncio.run(brain.run('Visit "Guide" link then "Index" link.'))
+    latest = provider.calls[1]["messages"][-1].content
+    assert ('control to press is "Index"' in latest) == (change == "renumbered")
+
+
 def test_a_chain_presses_a_control_that_appears_after_the_line_before_it():
     after_new = table(el(4, "Name", role="AXTextField"), SAVE, tid="t2")
 
