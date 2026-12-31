@@ -1331,6 +1331,9 @@ WINDOW_SITES = {
     ("DrawOverlay.swift", "level"): 1,
     # the one-time Drive step window (DriveStepView): .floating, 500x290, never full-display
     ("main.swift", "level"): 1,
+    # the floating microphone (FloatingMicPanel): .floating, 150x42, never full-display
+    ("FloatingMic.swift", "contentRect"): 1,
+    ("FloatingMic.swift", "level"): 1,
 }
 SITE_PATTERNS = {
     "contentRect": re.compile(r"contentRect:"),

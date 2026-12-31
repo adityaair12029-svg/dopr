@@ -77,6 +77,8 @@ class EnergyVAD:
     _steady_lo: float = 0.0  # the range of levels in that run
     _steady_hi: float = 0.0
     _peak_db: float = -120.0  # loudest chunk of this utterance
+    discard_overlong: bool = False
+    _discarding: bool = False
     _active: bool = False
     _buf: bytearray = field(default_factory=bytearray)
     _pre: list[bytes] = field(default_factory=list)
@@ -111,12 +113,23 @@ class EnergyVAD:
                 self._breaks = []
                 out.append(VADEvent("start", t=self._t))
             return out
-        self._buf.extend(pcm)
         if voiced:
             self._peak_db = max(self._peak_db, db)
         if voiced and self._silent_samples * 1000 >= self.hangover_ms * self.rate:
             self._breaks.append(len(self._buf) - len(pcm))
         self._silent_samples = 0 if voiced else self._silent_samples + samples
+        if self._discarding:
+            if self._silent_samples * 1000 >= self.hangover_ms * self.rate:
+                self._discarding = self._active = False
+                self._voiced_samples = 0
+                self._peak_db = -120.0
+            return out
+        self._buf.extend(pcm)
+        if self.discard_overlong and len(self._buf) >= 2 * self.max_utterance_s * self.rate:
+            self._discarding = True
+            self._buf.clear()
+            self._pre.clear()
+            return [VADEvent("overlong", t=self._t)]
         self._steady(db, voiced, samples)
         if emit_speech:
             out.append(VADEvent("speech", bytes(self._buf), self._t, tuple(self._breaks)))
