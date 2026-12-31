@@ -1254,6 +1254,7 @@ async def _run_async(args, cfg: Config) -> int:
                 named_press=getattr(cfg, "named_press", True),
                 read_back=read_back[0],
                 read_back_stop_on_change=read_back[1],
+                can_open=sys.platform == "win32",
             ),
         )
 
