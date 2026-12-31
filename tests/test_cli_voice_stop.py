@@ -24,6 +24,7 @@ SPEECH = b"\x40\x1f" * (RATE * 300 // 1000)
 CHUNK = RATE * 100 // 1000  # as a microphone sends it
 END = b"\x00\x00" * (RATE * 3)
 REQUEST = "open notes and write milk"
+SPOTIFY = "stop the music in Spotify"  # begins with a stop word, and is a request
 
 
 class Words:
@@ -119,11 +120,28 @@ def test_other_words_that_mention_stop_are_still_a_request(monkeypatch):
             for pcm in (SPEECH, END, SPEECH, END):
                 yield pcm, RATE
 
-        more = "stop the music in Spotify"
-        started, _ = start(monkeypatch, brain, Words(REQUEST, more), None, chunks())
+        started, _ = start(monkeypatch, brain, Words(REQUEST, SPOTIFY), None, chunks())
         assert await asyncio.wait_for(started, 5) == REQUEST
         await asyncio.wait_for(brain._voice_task, 5)
-        assert not brain.killswitch.stopped and brain.heard == [REQUEST, more]
+        assert not brain.killswitch.stopped and brain.heard == [REQUEST, SPOTIFY]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("decider", [None, Judge()], ids=["no-decider", "addressed"])
+@pytest.mark.parametrize("said, task", [("Stop.", None), (SPOTIFY, SPOTIFY)], ids=["stop", "stop-the-music"])
+def test_while_idle_only_a_request_starts_a_task(monkeypatch, decider, said, task):
+    async def run():
+        brain = Listener()
+
+        async def chunks():
+            for pcm in (SPEECH, END):
+                yield pcm, RATE
+
+        started, _ = start(monkeypatch, brain, Words(said), decider, chunks())
+        assert await asyncio.wait_for(started, 5) == task
+        await asyncio.wait_for(brain._voice_task, 5)
+        assert brain.heard == ([task] if task else []) and not brain.killswitch.stopped
 
     asyncio.run(run())
 
@@ -211,7 +229,15 @@ class Clicks(_RecordingExecutor):
         return await super().execute(cmd, frame, **kw)
 
 
-def test_the_brain_sends_nothing_after_the_spoken_stop(monkeypatch):
+@pytest.mark.parametrize(
+    "said, ran, status",
+    [
+        ("Stop.", ["click 10 10"], "stopped"),
+        (SPOTIFY, ["click 10 10", "click 20 20", 'done "both clicked"'], "done"),
+    ],
+    ids=["stop", "stop-the-music"],
+)
+def test_only_a_stop_interrupts_the_running_brain(monkeypatch, said, ran, status):
     async def run():
         clock, ring, killswitch = SessionClock(), FrameRing(), KillSwitch()
         clicks = Clicks(killswitch)
@@ -249,11 +275,12 @@ def test_the_brain_sends_nothing_after_the_spoken_stop(monkeypatch):
                 yield pcm, RATE
             said_stop.set()
 
-        started, _ = start(monkeypatch, brain, Words(REQUEST, "Stop."), None, chunks())
+        started, _ = start(monkeypatch, brain, Words(REQUEST, said), None, chunks())
         task = await asyncio.wait_for(started, 5)
         result = await asyncio.wait_for(brain.run(task), 10)
         await asyncio.wait_for(brain._voice_task, 5)
-        assert [r["raw"] for r in clicks.ran] == ["click 10 10"]
-        assert result.status == "stopped"
+        assert [r["raw"] for r in clicks.ran] == ran
+        assert result.status == status
+        assert (SPOTIFY in brain.transcript) == (said == SPOTIFY)  # the running task hears it
 
     asyncio.run(run())
