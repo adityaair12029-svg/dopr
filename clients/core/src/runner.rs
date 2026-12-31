@@ -14,7 +14,6 @@
 //! captured or touched. Without `--fake` the OS backends are used once they
 //! exist. A headless client denies every confirmation.
 
-use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use crate::backend::Backends;
@@ -59,8 +58,14 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         let mut value = || it.next().cloned().ok_or(format!("{flag} needs a value"));
         match flag.as_str() {
             "--brain" => a.brain = value()?,
+            // Given twice, the first request or app was dropped without a word
+            // (public #3258): refuse instead, before anything is sent or shared.
+            "--text" if a.text.is_some() => return Err(REPEATED_TEXT.into()),
             "--text" => a.text = Some(value()?),
             "--mode" => a.mode = Mode::parse(&value()?).ok_or("mode is dry-run, background, guide or drive")?,
+            "--private" if a.private.is_some() => {
+                return Err("--private was given more than once: a run shares one app".into());
+            }
             "--private" => a.private = Some(value()?),
             "--seconds" => a.seconds = value()?.parse().map_err(|_| "seconds must be a number")?,
             "--fake" => a.fake = true,
@@ -115,6 +120,9 @@ fn startup_private_display(
     private_display(binding, displays, windows).or_else(|| (platform == Some("linux")).then_some(1))
 }
 
+const REPEATED_TEXT: &str = "--text was given more than once: this client takes one --text per run \
+     (for several tasks, put them in one --text as a numbered list, one task per line)";
+
 pub const USAGE: &str = "usage: [--fake] [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--yes] [--show-password-managers]
 Without --text, check the brain connection and exit. The default mode is dry-run.
 --fake uses a simulated desktop. It does not select an offline model.";
@@ -141,8 +149,9 @@ pub const FAKE_TARGET: TargetBinding = TargetBinding {
 const TASK_TIMEOUT: &str = "timed out before the task ended";
 /// Brain errors that refuse the request itself: the model has no key, a
 /// scripted demo model was asked to act outside dry-run, or the model spec
-/// can never work (a vendor with no model, public #2487).
-const REFUSED_REQUEST: [&str; 3] = ["missing_key", "dry_run_only", "bad_config"];
+/// can never work (a vendor with no model, public #2487), or every item of
+/// a checklist is already checked (public #3591).
+const REFUSED_REQUEST: [&str; 4] = ["missing_key", "dry_run_only", "bad_config", "nothing_to_do"];
 /// What a run without `--text` prints: it captured nothing.
 pub const NO_SCREEN_SENT: &str = "connected, no screen sent (no --text: connection check only)";
 /// Printed for a brain this launch did not start: it holds no token we
@@ -213,7 +222,16 @@ pub struct RunHooks {
     /// the bundled brain). None: the token a launcher put in the environment
     /// for this brain URL, if any (`owner::from_env`).
     pub owner_token: Option<String>,
+    /// Polled between brain messages: true once a window of the target was
+    /// mapped or unmapped since the last poll (X11: minimized, or moved to
+    /// another desktop). The run captures at once instead of at the next
+    /// regular check, so a hidden window's hold reaches the brain within a
+    /// read, not up to a second later (public #3401). None: regular checks only.
+    pub window_changed: Option<WindowChanged>,
 }
+
+/// See [`RunHooks::window_changed`].
+pub type WindowChanged = Box<dyn FnMut() -> bool>;
 
 impl RunHooks {
     /// The hooks of a `--fake` run: the fake target, no user input, no
@@ -224,6 +242,7 @@ impl RunHooks {
             user_events: Box::new(Vec::new),
             consent: None,
             owner_token: None,
+            window_changed: None,
         }
     }
 }
@@ -294,7 +313,7 @@ pub fn run_with_output(
     // hint, nothing else, and like any bare launch it sends no frame.
     if windows_probe {
         if let Some(env) = created.missing_key_env.as_deref() {
-            output(missing_key_fix(env, c.cfg.platform.as_deref()));
+            output(missing_key_fix(env, c.cfg.platform.as_deref(), key_set_here(env)));
         }
         return Ok(());
     }
@@ -304,7 +323,8 @@ pub fn run_with_output(
     } else {
         output(format!("{NOT_VERIFIED} at {}", a.brain));
     }
-    output(disclosure::line(&created, &disclosure::env_base_url));
+    // A brain on another machine gets every frame: named, never "this computer".
+    output(disclosure::line_for(&created, &disclosure::env_base_url, &a.brain));
     // No request, no frame: a bare launch (the Linux menu entry, the Windows
     // Start menu check) only checks the connection and sends no frame. The
     // binaries give such a run the fake backends, so no screen backend (on
@@ -319,13 +339,13 @@ pub fn run_with_output(
     // hi") need no model, and the brain runs them without a key; any other
     // request ends with the brain's missing_key error, as before.
     if let Some(env) = created.missing_key_env.as_deref() {
-        output(missing_key_fix(env, c.cfg.platform.as_deref()));
+        output(missing_key_fix(env, c.cfg.platform.as_deref(), key_set_here(env)));
     }
     // Real runs: the user accepts the recipients before the first frame.
     if let Some(gate) = &mut hooks.consent {
-        // A brain on another machine receives the screen itself.
-        let mut recipients = disclosure::recipients(&created, &disclosure::env_base_url);
-        recipients.extend(disclosure::brain_recipient(&a.brain));
+        // A brain on another machine receives the screen itself, and its
+        // servers are not on this computer whatever it reports.
+        let recipients = disclosure::recipients_for(&created, &disclosure::env_base_url, &a.brain);
         // Keep reading the socket while the user reads the question: the
         // brain's keepalive closed a session left unread for about 40 s
         // (public #2555). Nothing read here is acted on before the yes.
@@ -342,7 +362,13 @@ pub fn run_with_output(
     }
     c.send_text(text)?;
     let start = Instant::now();
-    let outcome = wait_for_task(&mut c, Duration::from_secs(a.seconds), || start.elapsed());
+    let mut window_changed = hooks.window_changed.take().unwrap_or_else(|| Box::new(|| false));
+    let outcome = wait_for_task_watching(
+        &mut c,
+        Duration::from_secs(a.seconds),
+        || start.elapsed(),
+        &mut *window_changed,
+    );
     // Exit: let go of anything the agent still holds (the Drop does it too,
     // for error paths; this one reports what was released).
     let released = c.release_input();
@@ -378,8 +404,13 @@ pub const DRY_RUN_NOTE: &str =
 /// line dry-run only planned, that nothing reached the app. A bare `ok=true`
 /// read as typed when nothing was (public #3003, #2809).
 fn result_line(r: &crate::protocol::CommandResult) -> String {
-    let planned_only =
-        r.ok && r.observed.as_ref().and_then(|o| o.get("via")).and_then(|v| v.as_str()) == Some("dry-run");
+    let observed = |key: &str| r.observed.as_ref().and_then(|o| o.get(key));
+    let planned_only = r.ok && observed("via").and_then(|v| v.as_str()) == Some("dry-run");
+    if r.ok && observed("verified").and_then(|v| v.as_bool()) == Some(false) {
+        // Typed, but the text could not be read back (public #3454).
+        let why = observed("unverified").and_then(|v| v.as_str()).unwrap_or("unknown");
+        return format!("{} ok=true {UNVERIFIED_NOTE} ({why})", r.cmd_id);
+    }
     let note = if planned_only {
         DRY_RUN_NOTE
     } else {
@@ -388,14 +419,31 @@ fn result_line(r: &crate::protocol::CommandResult) -> String {
     format!("{} ok={} {}", r.cmd_id, r.ok, note)
 }
 
+/// What a result line says when the typed text could not be read back.
+pub const UNVERIFIED_NOTE: &str = "typed, but not verified: the app's text could not be read back";
+
 /// How long one keepalive read waits while the consent question is open.
 const KEEP_ALIVE_READ: Duration = Duration::from_millis(100);
 
 /// How to set the model key the brain is missing. Only a plain variable name
 /// is printed; anything else the brain reports becomes a generic name.
-fn missing_key_fix(env: &str, platform: Option<&str>) -> String {
+/// `set_here`: this client's own environment has the key, so the brain is
+/// one that started before it was set (or in another shell): setting it
+/// again would change nothing, so the line says to restart that brain
+/// (user video, triage 13b).
+fn missing_key_fix(env: &str, platform: Option<&str>, set_here: bool) -> String {
     let plain = !env.is_empty() && env.len() <= 128 && env.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
     let name = if plain { env } else { "the model API key" };
+    if plain && set_here {
+        let restart = if platform == Some("windows") {
+            "Close the \"Freefall brain\" window (or press Ctrl+C where freefall-brain runs), then start Freefall again."
+        } else {
+            "Stop the brain (Ctrl+C in its terminal), then start it again from this terminal."
+        };
+        return format!(
+            "Missing model key. This terminal has {name}, but the brain does not: it was started before {name} was set, or in another terminal. {restart}"
+        );
+    }
     if platform == Some("windows") || !plain {
         format!(
             "Missing model key. Set {name} in your user environment variables, then restart the brain and Freefall."
@@ -405,6 +453,12 @@ fn missing_key_fix(env: &str, platform: Option<&str>) -> String {
             "Missing model key. Run export {name}=<your key>, then restart the brain and Freefall from that terminal."
         )
     }
+}
+
+/// Whether this process has `env` set to something (the value is never read
+/// further).
+fn key_set_here(env: &str) -> bool {
+    std::env::var_os(env).is_some_and(|v| !v.is_empty())
 }
 
 /// Session log lines for the terminal, each with `prefix`. A run whose
@@ -426,14 +480,78 @@ pub fn log_lines(prefix: &str, log: impl IntoIterator<Item = String>) -> Vec<Str
         .collect()
 }
 
-/// Answer the brain until the task ends. `Ok` when it is done or the user
-/// pressed Esc twice (their own stop, reported as a line); an error when the
-/// brain stopped it or `budget` ran out. Polls take the remaining budget, so a
-/// huge `--seconds` never overflows an `Instant`.
-fn wait_for_task<T: Transport>(
+/// A single --text can start a list. The server announces its user
+/// tasks in order before the first item ends. Model-added tasks may stay
+/// queued indefinitely and never belong to this request.
+#[derive(Default)]
+struct RequestTasks {
+    // Task ID and whether the latest update was terminal.
+    pending: std::collections::VecDeque<(serde_json::Value, bool)>,
+    collecting: bool,
+    stopped: bool,
+}
+
+impl RequestTasks {
+    fn update(&mut self, t: crate::protocol::TaskUpdated) -> Option<Result<(), String>> {
+        let origin = t.origin.as_deref();
+        if origin == Some("model") {
+            return None;
+        }
+        let ended = match t.state.as_str() {
+            "done" | "stopped" => true,
+            "active" | "queued" => false,
+            _ => return None,
+        };
+        if let Some((_, finished)) = self.pending.iter_mut().find(|(id, _)| *id == t.task_id) {
+            *finished = ended;
+        } else {
+            if self.pending.is_empty() {
+                // Older brains omit origin. Follow just the first ID as before.
+                self.collecting = origin == Some("user");
+            } else if !self.collecting || origin != Some("user") || t.state != "queued" {
+                return None;
+            }
+            if self.pending.len() >= 20 {
+                // MAX_ITEMS in tasks/queue.py.
+                return Some(Err("too many tasks in one request".into()));
+            }
+            self.pending.push_back((t.task_id, ended));
+        }
+        if !ended {
+            return None;
+        }
+        self.collecting = false;
+        // A list may continue after a failure, but its exit must still fail.
+        self.stopped |= t.state == "stopped";
+        // A planner can finish a later item and activate it again. The
+        // server skips it only if it is still done when its turn comes.
+        while self.pending.front().is_some_and(|(_, finished)| *finished) {
+            self.pending.pop_front();
+        }
+        if !self.pending.is_empty() {
+            return None;
+        }
+        Some(if self.stopped {
+            Err("task stopped".into())
+        } else {
+            Ok(())
+        })
+    }
+}
+
+/// Answer the brain until the request's tasks end. Ok when all are done
+/// or the user pressed Esc twice (their own stop, reported as a line); an
+/// error when the brain stopped it or `budget` ran out. Another task's done
+/// or stop never ends the run. Polls take the remaining budget, so a huge
+/// `--seconds` never overflows an `Instant`.
+///
+/// Captures as soon as `window_changed` says a window of the target was
+/// mapped or unmapped ([`RunHooks::window_changed`]).
+fn wait_for_task_watching<T: Transport>(
     c: &mut Client<T>,
     budget: Duration,
     mut elapsed: impl FnMut() -> Duration,
+    window_changed: &mut dyn FnMut() -> bool,
 ) -> Result<(), String> {
     // Allow one repaint at the 4 fps cadence of the Swift and Python clients.
     const REPAINT: Duration = Duration::from_millis(250);
@@ -441,11 +559,7 @@ fn wait_for_task<T: Transport>(
     let mut response: Option<Duration> = None;
     let mut regular = PERIOD;
     let mut last_frame = Duration::ZERO;
-    // The brain announces the user's whole list (active, queued, ...) before
-    // the first task ends. Only it knows which requests split into a list.
-    // Model-added tasks can stay queued indefinitely. Never wait for those.
-    let mut pending = HashSet::new();
-    let (mut stopped, mut finished) = (0, 0);
+    let mut tasks = RequestTasks::default();
     loop {
         let now = elapsed();
         let remaining = budget.saturating_sub(now);
@@ -470,31 +584,11 @@ fn wait_for_task<T: Transport>(
             return Ok(()); // Esc twice while a batch ran
         }
         match event {
-            Some(BrainEvent::TaskUpdated(t)) => match (t.origin.as_deref(), t.state.as_str()) {
-                (Some("user"), "active" | "queued") => {
-                    pending.insert(t.task_id);
+            Some(BrainEvent::TaskUpdated(t)) => {
+                if let Some(outcome) = tasks.update(t) {
+                    return outcome;
                 }
-                // Older brains omit origin and send one task. A new note
-                // can repeat an already finished task while another runs.
-                (None | Some("user"), "done" | "stopped") if pending.is_empty() || pending.remove(&t.task_id) => {
-                    finished += 1;
-                    if t.state == "stopped" {
-                        stopped += 1;
-                    }
-                    if pending.is_empty() {
-                        // "done" can be a question. Leave the reason to the brain.
-                        if finished > 1 {
-                            c.log.push(format!("task list: {finished} tasks, {stopped} stopped"));
-                        }
-                        return if stopped == 0 {
-                            Ok(())
-                        } else {
-                            Err("task stopped".into())
-                        };
-                    }
-                }
-                _ => {}
-            },
+            }
             // The brain refused the request before any task existed: no task
             // will ever end, so stop now with its words instead of waiting
             // out --seconds and saying "timed out".
@@ -517,6 +611,11 @@ fn wait_for_task<T: Transport>(
             };
             response = Some(now.saturating_add(delay));
         }
+        if window_changed() {
+            // Minimized or moved away: the capture finds no window and sends
+            // the hold. Still never two frames back to back (`due`).
+            response = Some(response.map_or(now, |at| at.min(now)));
+        }
         if now >= due(response) {
             c.poll_user()?;
             if c.stopped() {
@@ -532,6 +631,16 @@ fn wait_for_task<T: Transport>(
         }
     }
     Err(TASK_TIMEOUT.into())
+}
+
+/// [`wait_for_task_watching`] with regular checks only.
+#[cfg(test)]
+fn wait_for_task<T: Transport>(
+    c: &mut Client<T>,
+    budget: Duration,
+    elapsed: impl FnMut() -> Duration,
+) -> Result<(), String> {
+    wait_for_task_watching(c, budget, elapsed, &mut || false)
 }
 
 #[cfg(test)]
@@ -1037,15 +1146,15 @@ mod tests {
         for (client, fix) in [
             (
                 "freefall-windows/0.2",
-                "Missing model key. Set OPENROUTER_API_KEY in your user environment variables",
+                "Missing model key. Set FREEFALL_TEST_UNSET_KEY in your user environment variables",
             ),
             (
                 "freefall-linux/0.2",
-                "Missing model key. Run export OPENROUTER_API_KEY=<your key>",
+                "Missing model key. Run export FREEFALL_TEST_UNSET_KEY=<your key>",
             ),
         ] {
             let mut created = anthropic_brain();
-            created["missing_key_env"] = "OPENROUTER_API_KEY".into();
+            created["missing_key_env"] = "FREEFALL_TEST_UNSET_KEY".into();
             let (url, brain) = stub_brain(created);
             let a = parse_args(&s(&["--brain", &url, "--text", "hi", "--seconds", "5"])).unwrap();
             let path = consent_file("missing-key");
@@ -1082,8 +1191,44 @@ mod tests {
             let _ = std::fs::remove_dir_all(path.parent().unwrap());
         }
         // A reported name that is not a plain variable name is never printed.
-        assert!(!missing_key_fix("A B; rm", Some("linux")).contains("rm"));
-        assert!(missing_key_fix("", Some("windows")).contains("the model API key"));
+        assert!(!missing_key_fix("A B; rm", Some("linux"), true).contains("rm"));
+        assert!(missing_key_fix("", Some("windows"), false).contains("the model API key"));
+    }
+
+    #[test]
+    fn a_key_this_terminal_has_but_the_brain_lacks_says_to_restart_the_brain() {
+        // User video (triage 13b): a brain started before the key was set
+        // kept saying "Set <key>", and setting it again changed nothing.
+        let windows = missing_key_fix("OPENROUTER_API_KEY", Some("windows"), true);
+        assert!(windows.starts_with("Missing model key. This terminal has OPENROUTER_API_KEY, but the brain does not"));
+        assert!(windows.contains("Close the \"Freefall brain\" window"), "{windows}");
+        assert!(
+            !windows.contains("Set OPENROUTER_API_KEY"),
+            "never asks to set it again: {windows}"
+        );
+        let linux = missing_key_fix("OPENROUTER_API_KEY", Some("linux"), true);
+        assert!(
+            linux.contains("start it again from this terminal") && !linux.contains("export"),
+            "{linux}"
+        );
+        // A name that is not plain stays generic, whatever this shell has.
+        assert!(missing_key_fix("A B", Some("windows"), true).starts_with("Missing model key. Set the model API key"));
+        // From a real run: PATH is set in every test process, so a brain that
+        // reports it missing is one this shell has it for.
+        let mut created = anthropic_brain();
+        created["missing_key_env"] = "PATH".into();
+        let (url, brain) = stub_brain(created);
+        let a = parse_args(&s(&["--brain", &url, "--text", "hi", "--seconds", "5"])).unwrap();
+        let mut seen = Vec::new();
+        let (backends, _h) = fakes::backends(None);
+        run_with_output("freefall-windows/0.2", &a, backends, RunHooks::fake(), |l| seen.push(l)).unwrap();
+        brain.join().unwrap();
+        let fixes: Vec<_> = seen.iter().filter(|l| l.starts_with("Missing model key")).collect();
+        assert_eq!(fixes.len(), 1, "{seen:?}");
+        assert!(
+            fixes[0].contains("This terminal has PATH, but the brain does not"),
+            "{seen:?}"
+        );
     }
 
     #[test]
@@ -1109,6 +1254,26 @@ mod tests {
             result_line(&result(false, None, Some("no_frame_mapping"))),
             "c_1 ok=false no_frame_mapping"
         );
+    }
+
+    #[test]
+    fn a_typed_line_that_was_not_read_back_says_so() {
+        // public #3454: "ok=true" read as typed when nothing showed the text arrived.
+        use crate::protocol::CommandResult;
+        let result = |observed: serde_json::Value| CommandResult {
+            cmd_id: "c_1".into(),
+            ok: true,
+            at: 1.0,
+            error: None,
+            observed: Some(observed),
+        };
+        let unread = serde_json::json!({"via": "pid-events", "verified": false, "unverified": "read_failed"});
+        assert_eq!(
+            result_line(&result(unread)),
+            format!("c_1 ok=true {UNVERIFIED_NOTE} (read_failed)")
+        );
+        let verified = serde_json::json!({"via": "pid-events", "verified": true});
+        assert_eq!(result_line(&result(verified)), "c_1 ok=true ");
     }
 
     #[test]
@@ -1165,52 +1330,41 @@ mod tests {
     }
 
     #[test]
-    fn task_lists_wait_for_user_tasks_only_and_report_partial_failure() {
+    fn an_all_checked_list_ends_at_once_and_other_errors_still_wait() {
+        // public #3591: every item of the checklist was already checked, so no
+        // task will ever start. The brain says so with `nothing_to_do`; a
+        // generic `bad_event` still waits for the task as before.
         use crate::protocol::{encode, ev};
         use crate::transport::mem_pair;
         use serde_json::json;
 
-        let run = |updates: &[(&str, &str, &str)], budget_ms| {
+        let all_checked = "nothing to do: every task in the list is already checked off";
+        let cases = [
+            ("nothing_to_do", all_checked, Err(all_checked.to_string())),
+            (
+                "bad_event",
+                "Invalid event or busy session",
+                Err(TASK_TIMEOUT.to_string()),
+            ),
+        ];
+        for (code, message, expected) in cases {
             let (transport, mut brain) = mem_pair();
-            let mut c = Client::new(ClientConfig::new("test"), transport, fakes::backends(None).0);
-            for (i, (id, state, origin)) in updates.iter().enumerate() {
-                let task = json!({"task_id": id, "state": state, "title": "same title", "origin": origin});
-                brain
-                    .send_text(encode(ev::TASK_UPDATED, Some("s_1"), 1.0, i as u64 + 1, &task))
-                    .unwrap();
-            }
-            drop(brain);
-            let mut clock = (0..).map(Duration::from_millis);
-            let outcome = wait_for_task(&mut c, Duration::from_millis(budget_ms), || clock.next().unwrap());
-            (outcome, c.log.clone())
-        };
-
-        let list = |first, second| {
-            [
-                ("a", "active", "user"),
-                ("b", "queued", "user"),
-                ("a", first, "user"),
-                ("later", "queued", "model"),
-                ("other", "stopped", "model"),
-                ("a", first, "user"), // another note on a
-                ("b", "active", "user"),
-                ("b", second, "user"),
-            ]
-        };
-        let success = list("done", "done");
-        // No answer for b yet: neither the connection closing nor the shared
-        // deadline passing after a is a successful run.
-        assert_eq!(run(&success[..3], 100).0, Err("brain closed the session".into()));
-        assert_eq!(run(&success, 5).0, Err(TASK_TIMEOUT.into()));
-        assert_eq!(
-            run(&success, 100),
-            (Ok(()), vec!["task list: 2 tasks, 0 stopped".into()])
-        );
-        // "keep going if one fails": b still runs, but cannot erase a's failure.
-        for partial in [list("stopped", "done"), list("done", "stopped")] {
-            let (outcome, log) = run(&partial, 100);
-            assert_eq!(outcome, Err("task stopped".into()));
-            assert_eq!(log, ["task list: 2 tasks, 1 stopped"]);
+            let mut c = Client::new(
+                ClientConfig::new("freefall-windows/0.2"),
+                transport,
+                fakes::backends(None).0,
+            );
+            let created = json!({"session": "s_1", "brain": "test"});
+            brain
+                .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created))
+                .unwrap();
+            c.start(Duration::from_secs(1)).unwrap();
+            let error = json!({"code": code, "message": message});
+            brain.send_text(encode(ev::ERROR, Some("s_1"), 1.0, 2, &error)).unwrap();
+            let budget = Duration::from_secs(30);
+            let mut clock = [0, 0, 0, 0].into_iter().map(Duration::from_secs);
+            let outcome = wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget));
+            assert_eq!(outcome, expected, "{code}");
         }
     }
 
@@ -1254,6 +1408,157 @@ mod tests {
         check(&["stopped"], 2, Err("task stopped".into()), 1);
         check(&["active"], 1, Err(TASK_TIMEOUT.into()), 1);
         check(&["active", "done"], 2, Ok(()), 2);
+    }
+
+    fn task_updates(events: &[serde_json::Value], error: Option<(&str, &str)>) -> Result<(), String> {
+        use crate::protocol::{encode, ev};
+        use crate::transport::mem_pair;
+        use serde_json::json;
+
+        let (transport, mut brain) = mem_pair();
+        let mut c = Client::new(ClientConfig::new("test"), transport, fakes::backends(None).0);
+        let created = json!({"session": "s_1", "brain": "test"});
+        brain
+            .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created))
+            .unwrap();
+        c.start(Duration::from_secs(1)).unwrap();
+        let mut seq = 2;
+        for task in events {
+            brain
+                .send_text(encode(ev::TASK_UPDATED, Some("s_1"), 1.0, seq, task))
+                .unwrap();
+            seq += 1;
+        }
+        if let Some((code, message)) = error {
+            let e = json!({"code": code, "message": message});
+            brain.send_text(encode(ev::ERROR, Some("s_1"), 1.0, seq, &e)).unwrap();
+        }
+        // The clock stands still for more reads than there are events,
+        // then the budget runs out.
+        let budget = Duration::from_secs(30);
+        let mut clock = std::iter::repeat_n(Duration::ZERO, 2 * events.len() + 4);
+        wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget))
+    }
+
+    #[test]
+    fn only_the_requests_own_task_ends_the_run() {
+        use serde_json::json;
+        let run = task_updates;
+        let user = |id: u64, state: &str| json!({"task_id": id, "state": state, "title": "t", "origin": "user"});
+        let model = |id: u64, state: &str| json!({"task_id": id, "state": state, "title": "m", "origin": "model"});
+        let bare = |id: u64, state: &str| json!({"task_id": id, "state": state, "title": "t"});
+
+        // Another task's done does not end the request.
+        let other_done = [user(1, "active"), model(2, "active"), model(2, "done")];
+        assert_eq!(run(&other_done, None), Err(TASK_TIMEOUT.into()));
+        // Nor does a model task announced before the request's own task.
+        assert_eq!(
+            run(&[model(2, "done"), user(1, "active")], None),
+            Err(TASK_TIMEOUT.into())
+        );
+        // Nor another task's stop.
+        assert_eq!(
+            run(&[user(1, "active"), model(2, "stopped")], None),
+            Err(TASK_TIMEOUT.into())
+        );
+        // The request's own done does.
+        let own_done = [user(1, "active"), model(2, "done"), user(1, "done")];
+        assert_eq!(run(&own_done, None), Ok(()));
+        assert_eq!(run(&[model(2, "done"), user(1, "done")], None), Ok(()));
+        // A stop (cancel) of the request's own task still ends it.
+        let own_stopped = [user(1, "active"), model(2, "done"), user(1, "stopped")];
+        assert_eq!(run(&own_stopped, None), Err("task stopped".into()));
+        // So does an error that refuses the request.
+        let refused = Some(("missing_key", "No key for OpenRouter."));
+        assert_eq!(
+            run(&[user(1, "active"), model(2, "done")], refused),
+            Err("No key for OpenRouter.".into())
+        );
+        // A later user task (another request's) is not the run's task either.
+        assert_eq!(
+            run(&[user(1, "active"), user(3, "done")], None),
+            Err(TASK_TIMEOUT.into())
+        );
+        // A brain that sends no origin: the first task announced, as before.
+        assert_eq!(
+            run(&[bare(1, "active"), bare(2, "queued"), bare(1, "done")], None),
+            Ok(())
+        );
+        assert_eq!(run(&[bare(1, "active"), bare(1, "done")], None), Ok(()));
+        assert_eq!(
+            run(&[bare(1, "active"), bare(2, "done")], None),
+            Err(TASK_TIMEOUT.into())
+        );
+    }
+
+    // The server publishes one request's IDs in list order. Titles can repeat.
+    fn run_list(updates: &[(u64, &str, &str)]) -> Result<(), String> {
+        let events: Vec<_> = updates
+            .iter()
+            .map(|(id, state, origin)| {
+                serde_json::json!({
+                    "task_id":id,"state":state,"origin":origin,"title":"same"
+                })
+            })
+            .collect();
+        task_updates(&events, None)
+    }
+
+    #[test]
+    fn task_list_tracks_only_queued_user_items_and_keeps_partial_failure() {
+        let mut items = [
+            (1, "active", "user"),
+            (2, "queued", "user"),
+            (9, "queued", "model"),
+            (1, "done", "user"),
+            (1, "done", "user"), // a note publishes the terminal state again
+            (2, "active", "user"),
+            (3, "queued", "user"), // too late to belong to this request
+            (9, "stopped", "model"),
+            (2, "done", "user"),
+        ];
+        assert_eq!(run_list(&items[..8]), Err(TASK_TIMEOUT.into()));
+        assert_eq!(run_list(&items), Ok(()));
+        items[8].1 = "stopped";
+        assert_eq!(run_list(&items), Err("task stopped".into()));
+        items[8].1 = "done";
+        items[3].1 = "stopped"; // keep going if one fails
+        assert_eq!(run_list(&items[..4]), Err(TASK_TIMEOUT.into()));
+        assert_eq!(run_list(&items), Err("task stopped".into()));
+    }
+
+    #[test]
+    fn task_list_distinguishes_a_reactivated_sibling_from_a_past_item() {
+        // While running 1, the planner marks 2 done and then activates it.
+        // The server will run 2 after 1, even though 2 sent a done already.
+        let events = [
+            (1, "active", "user"),
+            (2, "queued", "user"),
+            (2, "done", "user"),
+            (1, "queued", "user"),
+            (2, "active", "user"),
+            (1, "done", "user"),
+            (1, "active", "user"), // 1 won't run again
+            (2, "queued", "user"),
+            (2, "done", "user"),
+        ];
+        assert_eq!(run_list(&events[..6]), Err(TASK_TIMEOUT.into()));
+        assert_eq!(run_list(&events), Ok(()));
+        // If 2 stays done, the server skips it.
+        let skipped = [events[0], events[1], events[2], events[5]];
+        assert_eq!(run_list(&skipped), Ok(()));
+    }
+
+    #[test]
+    fn task_list_counts_each_id_once_at_the_limit() {
+        let mut items = vec![(1, "active", "user")];
+        items.extend((2..=20).map(|i| (i, "queued", "user")));
+        items.push((20, "queued", "user"));
+        let mut too_many = items.clone();
+        too_many.push((21, "queued", "user"));
+        assert_eq!(run_list(&too_many), Err("too many tasks in one request".into()));
+        items.extend((1..=20).map(|i| (i, "done", "user")));
+        assert_eq!(run_list(&items), Ok(()));
     }
 
     // A transport on the runner's clock. A read advances to the next event
@@ -1347,6 +1652,130 @@ mod tests {
         frames
     }
 
+    // public #3401: a Private-mode target minimized (or moved to another
+    // desktop) at `away_ms`. Returns when each frame and the hold went out,
+    // in ms on the runner's clock. With `watch`, the X11 unmap reaches the
+    // run loop through `RunHooks::window_changed` (stubbed here).
+    fn hold_times(away_ms: Option<u64>, watch: bool, spurious_ms: Option<u64>) -> (Vec<u128>, Vec<u128>) {
+        use crate::protocol::{encode, ev};
+        use crate::transport::Incoming;
+        use serde_json::json;
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+
+        struct Script {
+            now: Rc<Cell<Duration>>,
+            created: Option<String>,
+            away: Option<Duration>,
+            windows: Rc<RefCell<Vec<WindowInfo>>>,
+            unmapped: Rc<Cell<bool>>,
+            frames: Rc<RefCell<Vec<u128>>>,
+            holds: Rc<RefCell<Vec<u128>>>,
+        }
+        impl Transport for Script {
+            fn send_text(&mut self, text: String) -> Result<(), String> {
+                if text.contains("\"frames_held\":\"") {
+                    self.holds.borrow_mut().push(self.now.get().as_millis());
+                }
+                Ok(())
+            }
+            fn send_binary(&mut self, _: Vec<u8>) -> Result<(), String> {
+                self.frames.borrow_mut().push(self.now.get().as_millis());
+                Ok(())
+            }
+            fn recv(&mut self, timeout: Duration) -> Result<Option<Incoming>, String> {
+                if let Some(created) = self.created.take() {
+                    return Ok(Some(Incoming::Text(created)));
+                }
+                let until = self.now.get() + timeout;
+                // The window manager unmaps the frame: the window list says
+                // so from now on, and the X server queues an UnmapNotify.
+                if let Some(at) = self.away.filter(|at| *at <= until) {
+                    self.away = None;
+                    self.now.set(at);
+                    self.windows.borrow_mut().clear();
+                    self.unmapped.set(true);
+                    return Ok(None);
+                }
+                self.now.set(until);
+                Ok(None)
+            }
+        }
+
+        let (backends, h) = fakes::backends(Some(FAKE_TARGET));
+        let now = Rc::new(Cell::new(Duration::ZERO));
+        let unmapped = Rc::new(Cell::new(false));
+        let frames = Rc::new(RefCell::new(Vec::new()));
+        let holds = Rc::new(RefCell::new(Vec::new()));
+        let t = Script {
+            now: now.clone(),
+            created: Some(encode(
+                ev::SESSION_CREATED,
+                Some("s_1"),
+                0.0,
+                1,
+                &json!({"session":"s_1","brain":"test"}),
+            )),
+            away: away_ms.map(Duration::from_millis),
+            windows: h.windows.clone(),
+            unmapped: unmapped.clone(),
+            frames: frames.clone(),
+            holds: holds.clone(),
+        };
+        let mut cfg = ClientConfig::new("test");
+        cfg.scope = CaptureScope::Private {
+            display: 1,
+            binding: FAKE_TARGET,
+            name: "Fixture".into(),
+        };
+        let mut c = Client::new(cfg, t, backends);
+        c.start(Duration::from_secs(1)).unwrap();
+        c.capture_once().unwrap();
+        let clock = now.clone();
+        let mut spurious = spurious_ms.map(Duration::from_millis);
+        let mut window_changed = move || {
+            if spurious.is_some_and(|at| clock.get() >= at) {
+                spurious = None;
+                return true; // a map event while the window stays visible
+            }
+            unmapped.replace(false)
+        };
+        let budget = Duration::from_millis(1600);
+        let outcome = if watch {
+            wait_for_task_watching(&mut c, budget, || now.get(), &mut window_changed)
+        } else {
+            wait_for_task(&mut c, budget, || now.get())
+        };
+        assert_eq!(outcome, Err(TASK_TIMEOUT.into()));
+        drop(c);
+        (frames.take(), holds.take())
+    }
+
+    #[test]
+    fn a_minimized_target_is_held_at_the_unmap_not_at_the_next_regular_check() {
+        // Without the watch the hold waits for the one-second check: for that
+        // long observe returned the old picture as current (public #3401).
+        assert_eq!(hold_times(Some(300), false, None), (vec![0], vec![1000]));
+        // The unmap the X server reports at once captures right away.
+        let (frames, holds) = hold_times(Some(300), true, None);
+        assert_eq!(frames, [0]);
+        assert_eq!(holds.len(), 1, "{holds:?}");
+        assert!(holds[0] <= 400, "held at {} ms, not at the unmap (300 ms)", holds[0]);
+    }
+
+    #[test]
+    fn a_still_visible_target_keeps_its_regular_frames_with_the_watch() {
+        // Nothing changes on screen: the same frames as without the watch,
+        // and never a hold for a window that is only still.
+        assert_eq!(hold_times(None, true, None), hold_times(None, false, None));
+        assert_eq!(hold_times(None, true, None), (vec![0, 1000], vec![]));
+        // A map event on a visible window captures it, one repaint after the
+        // last frame at the earliest, keeps the regular check and holds nothing.
+        let (frames, holds) = hold_times(None, true, Some(100));
+        assert_eq!(frames, [0, 250, 1000]);
+        assert!(holds.is_empty(), "{holds:?}");
+    }
+
     #[test]
     fn background_refresh_follows_the_last_action_and_keeps_the_regular_check() {
         let run = |batches: &[(u64, &[&str])]| frame_times(Mode::Background, batches, 1150);
@@ -1433,6 +1862,32 @@ mod tests {
         assert_eq!(
             startup_private_display(Some("windows"), app, &displays, &painted),
             Some(2)
+        );
+    }
+
+    #[test]
+    fn a_repeated_text_or_private_is_refused_not_dropped() {
+        // public #3258: only the last --text was kept, the first silently lost.
+        let err = parse_args(&s(&["--text", "Open Notepad", "--text", "Type hello"])).unwrap_err();
+        assert_eq!(err, REPEATED_TEXT);
+        assert!(err.contains("numbered list"));
+        // Refused even when a later flag is wrong or the value is missing.
+        assert_eq!(parse_args(&s(&["--text", "a", "--text"])).unwrap_err(), REPEATED_TEXT);
+        let err = parse_args(&s(&[
+            "--private",
+            "notepad",
+            "--mode",
+            "background",
+            "--private",
+            "calc",
+        ]))
+        .unwrap_err();
+        assert!(err.contains("--private was given more than once"), "{err}");
+        // Once each is still fine.
+        let a = parse_args(&s(&["--text", "Open Notepad", "--private", "notepad"])).unwrap();
+        assert_eq!(
+            (a.text.as_deref(), a.private.as_deref()),
+            (Some("Open Notepad"), Some("notepad"))
         );
     }
 

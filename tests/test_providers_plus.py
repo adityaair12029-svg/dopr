@@ -205,6 +205,43 @@ def test_vercel_errors_never_carry_the_key(offline, server, monkeypatch, caplog)
     assert KEY not in caplog.text
 
 
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        ({"message": None, "code": "rate_limit"}, "vercel error: rate_limit"),
+        ({"message": None, "type": "server_error"}, "vercel error: server_error"),
+        ({"message": 503, "type": "server_error"}, "vercel error: server_error (503)"),
+        ({"message": {"detail": "bad request"}}, "bad request"),
+        ({"message": ["first", "second"]}, "first"),
+    ],
+)
+def test_vercel_stream_error_handles_non_string_message(offline, server, monkeypatch, error, expected):
+    server.routes[("POST", "/v1/chat/completions")] = lambda body: sse({"error": error})
+    p = get_provider("vercel:a/b", vercel_cfg(monkeypatch, server))
+    with pytest.raises(ProviderError) as exc:
+        collect(p)
+    assert expected in str(exc.value)
+    if error.get("message") is None:
+        assert str(exc.value) == expected
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        {"message": None, "detail": KEY},
+        {"message": {"detail": KEY}},
+        {"message": f"upstream rejected key {KEY}"},
+    ],
+)
+def test_vercel_stream_error_redacts_secret(offline, server, monkeypatch, error):
+    server.routes[("POST", "/v1/chat/completions")] = lambda body: sse({"error": error})
+    p = get_provider("vercel:a/b", vercel_cfg(monkeypatch, server))
+    with pytest.raises(ProviderError) as exc:
+        collect(p)
+    assert KEY not in str(exc.value)
+    assert str(exc.value).startswith("vercel error: ")
+
+
 def test_tool_call_lines_follow_the_declared_argument_order():
     assert tool_call_line("click", '{"y": 2, "x": 1}', [CLICK]) == "click 1 2"
     assert tool_call_line("type", '{"text": "hi \\"you\\""}') == 'type "hi \\"you\\""'
@@ -239,6 +276,7 @@ def test_run_dry_run_with_vercel_against_the_fake_gateway(offline, server, monke
             "vercel:openai/gpt-6-luna",
             "--decider",
             "local",
+            "--accept-whole-screen",
             "--no-tap",
             "--text",
             "click Apply",
@@ -529,9 +567,9 @@ def test_a_cloned_repo_config_cannot_set_reasoning_effort(tmp_path, monkeypatch,
     monkeypatch.setattr(config, "CONFIG_PATHS", [tmp_path / "none.toml", config.CWD_CONFIG])
     monkeypatch.chdir(repo)
     monkeypatch.delenv("FREEFALL_REASONING_EFFORT", raising=False)
-    (repo / "freefall.toml").write_text('reasoning_effort = "high"\nmax_turns = 7\n', encoding="utf-8")
+    (repo / "freefall.toml").write_text('reasoning_effort = "high"\nring_size = 7\n', encoding="utf-8")
     cfg = config.load_config()
-    assert cfg.reasoning_effort == "" and cfg.max_turns == 7
+    assert cfg.reasoning_effort == "" and cfg.ring_size == 7
     assert "reasoning_effort" in capsys.readouterr().err
     # The user's own config (or --config) and the real environment still set it.
     assert config.load_config(repo / "freefall.toml").reasoning_effort == "high"

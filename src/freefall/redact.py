@@ -52,19 +52,28 @@ def _scrub_url_credentials(match: re.Match[str]) -> str:
     return token[:start] + "://" + MARK + token[at:]
 
 
+# A quote around a header name or its value: JSON writes `"`, a Python dict
+# repr (an httpx or requests error quoting the headers it sent) writes `'`.
+_Q = "[\"']?"
+
 _PATTERNS: list[tuple[re.Pattern[str], str]] = [
     # Authorization: Bearer <token>, Basic <token>
     (re.compile(r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=\-]{6,}", re.I), r"\1 " + MARK),
     # Authorization: <scheme> <token> — scrub the token, keep the scheme word, so
     # the value pattern below cannot eat the scheme and leave the token plain.
-    (re.compile(r"(authorization\"?\s*[:=]\s*\"?" + _AUTH_SCHEMES + r"\s+)[^\s\"',;&}]{6,}", re.I), r"\1" + MARK),
+    (
+        re.compile(r"(authorization" + _Q + r"\s*[:=]\s*" + _Q + _AUTH_SCHEMES + r"\s+)[^\s\"',;&}]{6,}", re.I),
+        r"\1" + MARK,
+    ),
     # Authorization: a scheme not listed above. An unknown scheme cannot be
     # told apart from the token, so nothing of the value survives (checking
     # only the first word let a long scheme be eaten and its token stay).
     (
         re.compile(
-            r"(authorization\"?\s*[:=]\s*\"?)"
-            r"(?!\s*(?:(?:Bearer|Basic)|" + _AUTH_SCHEMES + r")\b)[^\r\n\"']+",
+            r"(authorization" + _Q + r"\s*[:=]\s*" + _Q + ")"
+            # The quote in the lookahead: without it the match backs off the
+            # opening quote and scrubs the space before a known scheme.
+            r"(?!\s*" + _Q + r"\s*(?:(?:Bearer|Basic)|" + _AUTH_SCHEMES + r")\b)[^\r\n\"']+",
             re.I,
         ),
         r"\1" + MARK,
@@ -84,7 +93,7 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = [
     # api-key: ..., x-api-key=..., "api_key": "...", Authorization: <raw token>
     (
         re.compile(
-            r"((?:x-goog-api-key|x-api-key|api[_-]?key|access[_-]?token|authorization)\"?\s*[:=]\s*\"?)"
+            r"((?:x-goog-api-key|x-api-key|api[_-]?key|access[_-]?token|authorization)" + _Q + r"\s*[:=]\s*" + _Q + ")"
             r"(?!Bearer\b|Basic\b|" + _AUTH_SCHEMES + r"\b)[^\s\"',;&}]{6,}",
             re.I,
         ),
@@ -96,7 +105,10 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = [
     # "=", so the value runs to the next separator, not the next non-word.
     (
         re.compile(
-            r"(\b(?:signature|accountkey|sharedaccesskey|sharedaccesssignature)\"?\s*=\s*\"?)[^\s\"',;&}]{6,}",
+            # "=", or ":" after a quoted name (a dict repr or JSON key): a bare
+            # "signature: expected ..." is a sentence, not a secret.
+            r"(\b(?:signature|accountkey|sharedaccesskey|sharedaccesssignature)"
+            r"(?:" + _Q + r"\s*=|[\"']\s*:)\s*" + _Q + r")[^\s\"',;&}]{6,}",
             re.I,
         ),
         r"\1" + MARK,
@@ -111,6 +123,24 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\bAIza[0-9A-Za-z_\-]{30,}"), MARK),
     # JWTs: three base64url segments, the first carrying the {"alg"... header (eyJ...)
     (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}"), MARK),
+    # Tokens a tool or connector error can quote, each told apart by its vendor
+    # prefix and a long body; a bare prefix ("npm", "pypi-server") stays. Every
+    # pattern is a literal then one character class, so matching stays linear.
+    # GitHub: ghp_ (classic PAT), gho_ (OAuth), ghu_, ghs_, ghr_; github_pat_ (fine-grained)
+    (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{36,}"), MARK),
+    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{22,}"), MARK),
+    # Google OAuth client secrets
+    (re.compile(r"\bGOCSPX-[A-Za-z0-9_\-]{24,}"), MARK),
+    # AWS access key ids: AKIA (long-lived), ASIA (temporary, STS)
+    (re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"), MARK),
+    # GitLab personal access tokens
+    (re.compile(r"\bglpat-[A-Za-z0-9_\-]{20,}"), MARK),
+    # npm access tokens
+    (re.compile(r"\bnpm_[A-Za-z0-9]{36,}"), MARK),
+    # PyPI API tokens (a macaroon, well over a hundred characters)
+    (re.compile(r"\bpypi-[A-Za-z0-9_\-]{40,}"), MARK),
+    # Docker Hub personal and organization access tokens
+    (re.compile(r"\bdckr_(?:pat|oat)_[A-Za-z0-9_\-]{24,}"), MARK),
 ]
 
 
@@ -542,3 +572,16 @@ def error_text(exc: BaseException, limit: int = 300) -> str:
         text += f" ({host})"
     text = _URL.sub(_url_origin, redact(text))
     return " ".join(text.split())[:limit]
+
+
+def safe_error(exc: BaseException, limit: int = 300) -> str:
+    """`Type: message` of an error whose text came from elsewhere (a
+    provider call made by the decider), safe to print and log: `error_text`
+    (known key shapes scrubbed, every URL cut to its host), then key-like
+    tokens of no known shape scrubbed, all before the cut so no piece of a
+    key is left at the limit."""
+    name = type(exc).__name__
+    text = scrub_long_tokens(error_text(exc, limit=MAX_SCAN))
+    if text != name and not text.startswith(name + ":"):
+        text = f"{name}: {text}"  # a ProviderError's text carries no type
+    return text[:limit]

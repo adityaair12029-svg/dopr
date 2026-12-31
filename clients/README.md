@@ -11,6 +11,7 @@ make check-windows      # type-check the real Windows backends from any OS (need
 make test-linux         # Linux crate only
 make check-linux        # type-check the Linux backends for x86_64 Linux from any OS (rustup target)
 make e2e-linux          # Linux only: real backends against Xvfb, at-spi2-core and GTK windows
+FREEFALL_QT_E2E=1 make e2e-linux  # also check a Qt 6 QLineEdit (Ubuntu: python3-pyqt6, qt6-qpa-plugins)
 make appimage-linux     # Linux x86_64 only: AppImage with the bundled brain (the release workflow builds the published one)
 make build-clients      # release binaries
 ```
@@ -31,17 +32,6 @@ Try a client against a local brain, with the fakes:
 cargo run --manifest-path clients/Cargo.toml -p freefall-linux -- --fake --text "show me a dry run"
 ```
 
-For several tasks, pass one numbered or bulleted list as a single
-`--text` value, one item per line. For example, in Bash with the demo brain:
-
-```bash
-freefall-linux --fake --text $'1. Show a dry run\n2. Show another dry run'
-```
-
-Both clients wait for the whole list and print how many tasks stopped.
-`--seconds` covers the whole request. A stopped task makes the run fail
-even if the brain runs later items after `keep going if one fails`.
-
 Modes: dry-run (the default), background (needs `--private`: it acts only on
 the bound app), guide (explain, point and draw; the client refuses every
 acting command itself) and drive (needs the app's consent flow, so the
@@ -60,6 +50,10 @@ freefall-linux [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--
                [--max-width N]
 freefall-linux stop     stop the running client (see "Stop on any desktop")
 ```
+
+The Linux and Windows clients take `--text` and `--private` once per run; given
+twice, the run stops with an error instead of dropping the first one. For
+several tasks, put them in one `--text` as a numbered list, one task per line.
 
 Screenshots are scaled down by a whole factor to at most 1920 px wide.
 `--max-width N` (320 to 7680) sets another cap. A vision model on this
@@ -198,8 +192,19 @@ model only when you named one (`decider` / `stt` in the config file,
 `FREEFALL_DECIDER` / `FREEFALL_STT`, `--decider` / `--stt`). Both
 clients print at the start of every run which hosted services the brain sends
 the screen, text or audio to, from its `session.created`; a job an older brain
-does not report is printed as "an unknown service". `Freefall.AppImage brain`
-and `freefall-brain.cmd` run by hand do not add the flag.
+does not report is printed as "an unknown service". A planner or safety check
+on a server you run (Ollama, LM Studio, vLLM, Nemotron, OpenAI-compatible)
+counts as this computer only when the brain reports `screen_local` true and
+the address this shell sets, if any, is loopback; otherwise it is printed as
+"the Ollama server at <host>", or "the Ollama server set in the brain's
+config" when only the brain knows the address (an older brain, or one started
+with its own `FREEFALL_OLLAMA_BASE_URL` or `base_urls`). An Ollama cloud
+model (a tag ending in `:cloud` or `-cloud`) is printed as "Ollama's cloud
+(<model>)" whatever the address. A brain on another machine (`--brain`
+not on loopback) speaks of its own computer, so its `screen_local` is not
+taken for this one: the line starts with "screen, text and audio go to the
+brain at <host>, not this computer". `Freefall.AppImage brain`
+and `freefall-brain` run by hand do not add the flag.
 
 On Linux, if `--brain URL` selects an endpoint other than the default
 `ws://127.0.0.1:8765/v1/session`, the AppImage connects the client directly.

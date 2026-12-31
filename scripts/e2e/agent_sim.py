@@ -453,9 +453,10 @@ class RiskFrom:
     default: what answers when the configured decider is slow or fails), every
     other question from the fake decider (step_done 0.9, as the stub)."""
 
-    name = "sim"
-
     def __init__(self, risk, rest):
+        # The gate uses the scoring backend's name to decide whether an
+        # unfamiliar label was read. Preserve the offline scorer through this wrapper.
+        self.name = risk.name
         self.risk, self.rest = risk, rest
 
     async def decide(self, questions, *, text="", images=(), state=None):
@@ -624,7 +625,7 @@ async def _run_case(world, case, runs_dir, planner, ttft_ms, chunk_ms, fps, max_
 
     from .recall import product_brain, product_gate, product_session
 
-    planned_lines = planner in ("scripted", "keys")
+    planned_lines = planner in ("scripted", "first-part", "keys")
     tables = (ElementStore(), simui.Ids()) if planned_lines else None
     # The server's own objects, as for the app: a Session with the product
     # Config in Drive mode whose connection is the sim's client (SimClient),
@@ -650,8 +651,8 @@ async def _run_case(world, case, runs_dir, planner, ttft_ms, chunk_ms, fps, max_
     n_tasks = len(goal_items) + len(followups)
     replies: list = []
     if planned_lines:
-        if planner == "scripted":
-            planned = scripted.plan(case, n_tasks)
+        if planner in ("scripted", "first-part"):
+            planned = scripted.plan(case, n_tasks, first_part=planner == "first-part")
             magic = sum(
                 line.startswith("type " + '"' + scripted.MARK) for t in planned for r in t for line in r.splitlines()
             )
