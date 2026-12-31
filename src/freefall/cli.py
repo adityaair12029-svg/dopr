@@ -1523,12 +1523,21 @@ async def _voice_start(args, cfg: Config, decider, brain, out):
         else:
             brain.add_utterance(text)
 
+    def on_stop(text: str) -> None:
+        # As Esc twice, and as a stop word at the app's push to talk.
+        if first.done():
+            out(f"voice stop: {text!r}, stopping")
+            brain.killswitch.trigger("the user said stop")
+        else:
+            out(f"voice stop: {text!r}, nothing is running")
+
     pipe = VoicePipeline(
         stt,
         decider,
         partial_every_s=cfg.partial_every_s,
         on_intent=on_intent,
         on_final=on_final,
+        on_stop=on_stop,
         early=early_enabled(cfg),
         hangover_per_s_ms=_hangover_per_s_ms(cfg),
     )
