@@ -97,6 +97,13 @@ _TASKY = re.compile(
     r"\b(and|then|in|into|on|onto|to|with|for|from|at|about|after|before|until|so|that|which|if)\b|[,;:!?]", re.I
 )
 _ARTICLE = re.compile(r"^(a|an|the|my|some|this|that|new)\b", re.I)
+_WINDOW = re.compile(
+    r"(?:open|focus|switch to|bring up)\s+(?:the\s+|my\s+)?"
+    r"(?:(?P<suffix>.+?)\s+window(?:\s+in\s+(?P<app>.+?))?|window\s+(?:named\s+|called\s+)?"
+    r"(?P<prefix>.+?))(?:\s+again)?",
+    re.I,
+)
+_WINDOW_TASK = re.compile(r"\b(and|then|after|before|if|until)\b", re.I)
 _OPEN_NAME = re.compile(r"^[\w .'&+~/-]+$")
 # Folder names the client resolves itself (OpenTarget.folders): "applications
 # folder" means /Applications there, not ~/Applications.
@@ -261,7 +268,12 @@ def _open_target(rest: str) -> tuple[str, bool, bool] | None:
     name = name.strip()
     name, folder_n = re.subn(r"\sfolder$", "", name, flags=re.I)
     name = name.strip()
-    if (
+    return (name, app_n > 0, folder_n > 0) if _name_ok(name) else None
+
+
+def _name_ok(name: str) -> bool:
+    """A name `open` can take as it is: short, plain, not a task or a pronoun."""
+    return not (
         not name
         or len(name) > MAX_OPEN_CHARS
         or len(name.split()) > 4
@@ -269,9 +281,7 @@ def _open_target(rest: str) -> tuple[str, bool, bool] | None:
         or _ARTICLE.match(name)
         or _TASKY.search(name)
         or name.lower() in {"tab", "window", "it", "this", "that", "up", "a new tab", "new tab"}
-    ):
-        return None
-    return name, app_n > 0, folder_n > 0
+    )
 
 
 def _home_folder(home: Path, name: str) -> str | None:
@@ -318,6 +328,7 @@ def match(
     platform: str | None = None,
     app: str | None = None,
     home: Path | None = None,
+    window_focus: bool = False,
 ) -> Intent | None:
     """The instant command `text` asks for, or None (send it to the model).
 
@@ -390,6 +401,24 @@ def match(
     verb = verb_match.group(1).lower()
     rest = (verb_match.group(2) or "").strip()
 
+    # Allow a 120-character title plus the surrounding command words.
+    if window_focus and len(s) <= 180:
+        window = _WINDOW.fullmatch(s)
+        if window:
+            query = (window["suffix"] or window["prefix"]).strip()
+            scope = (window["app"] or "").strip()
+            # Keep an explicit "window in APP" separate from title words.
+            # Neither user field can contain the bracketed separator.
+            name = query + (" in " + scope if scope else "")
+            if (
+                query
+                and not _ARTICLE.match(query)
+                and len(name) <= 120
+                and _OPEN_NAME.fullmatch(name)
+                and not _WINDOW_TASK.search(name)
+            ):
+                return Intent("open", text="[window] " + query + (" [in] " + scope if scope else ""))
+
     # Quoted words are text to act on, never a shortcut ("search 'undo'").
     if not any(q in s for q in "\"'“”‘«»"):
         # Dictation and some keyboards send decomposed accents ("atra" plus a
@@ -424,7 +453,29 @@ def match(
             pane = rest.lower().removeprefix("the ").removesuffix(" settings")
             if pane in _PANES:
                 return Intent("open", text=f"{_PANES[pane]} Settings", local=True, direct=True)
-        parsed = _open_target(rest)
+        said = re.sub(r"^(the|my)\s+", "", rest, flags=re.I).strip()
+        # A quoted name or explicit path is literal, including a final "Again".
+        if not said.startswith(("/", "~/")):
+            if again := re.search(r"\sagain$", said, re.I):
+                said = said[: again.start()].rstrip().removesuffix(",").rstrip()
+            literal = _quoted(said)
+            if literal is not None:
+                # Quoted addresses keep literal punctuation. An invalid URL
+                # must not fall through to opening an app or folder by name.
+                if literal.endswith(".") and instant_link(literal[:-1]):
+                    return None
+                return Intent("open", text=literal) if _name_ok(literal) else None
+            plain = re.sub(r"\s(app|application)$", "", said, flags=re.I).strip()
+            plain = re.sub(r"\sfolder$", "", plain, flags=re.I).strip()
+            low_name = plain.lower()
+            if window_focus and low_name.endswith((" vs code", " vscode", " visual studio code")):
+                if len(plain) <= MAX_OPEN_CHARS and _OPEN_NAME.fullmatch(plain) and not _TASKY.search(plain):
+                    return Intent("open", text="[window] " + plain)
+            if low_name.endswith((" window", " tab", " vs code", " vscode", " visual studio code")):
+                return None  # A named window, tab or project needs the planner.
+            if low_name in {"vs code", "vscode"} and resolve_platform(platform) == "macos":
+                return Intent("open", text="Visual Studio Code")
+        parsed = _open_target(said)
         if parsed is None:
             return None
         name, is_app, is_folder = parsed

@@ -633,7 +633,9 @@ public final class Executor {
     /// Without it, typing into a password field is refused (`secure_field`).
     /// `activate` (`WireCommand.activate`): a Background `open` brings the
     /// app or folder forward; ignored for every other line and mode.
-    public func execute(_ cmd: Command, mapping: Mapping?, confirmed: Bool = false, localMenu: Bool = false, activate: Bool = false) -> ExecOutcome {
+    /// `isCurrent`: false once the session moved on; a window lookup stops there.
+    public func execute(_ cmd: Command, mapping: Mapping?, confirmed: Bool = false, localMenu: Bool = false, activate: Bool = false,
+                        isCurrent: () -> Bool = { true }) -> ExecOutcome {
         injected.begin()
         defer { injected.end() }
         commandDepth += 1
@@ -680,7 +682,7 @@ public final class Executor {
             }
             return ExecOutcome(ok: true, via: "ax-menu", postedAt: posted)
         }
-        if case .open(let name) = cmd { return open(name, activate: activate) }
+        if case .open(let name) = cmd { return open(name, activate: activate, isCurrent: isCurrent) }
         // The picture travels with the wire command; the session calls copyPicture.
         if case .copyRegion = cmd { return copyPicture(nil) }
         var planHeld = held
@@ -2555,10 +2557,13 @@ public final class Executor {
     /// forward. A session with a target app opens only that app. Drive
     /// reports only the opened app's display name for verification.
     /// `activate`: Background brings an app or folder forward too (never a link).
-    func open(_ name: String, activate: Bool = false) -> ExecOutcome {
+    func open(_ name: String, activate: Bool = false, isCurrent: () -> Bool = { true }) -> ExecOutcome {
         func fail(_ why: String) -> ExecOutcome { ExecOutcome(ok: false, error: why, via: "none") }
         // execute() refuses this first in Guide; kept here too so no path opens an app.
         if mode == .guide { return fail(Self.guideRefusal) }
+        if name.hasPrefix("[window] ") {
+            return WindowFocus.run(String(name.dropFirst("[window] ".count)), mode: mode, targetApp: targetApp, clock: clock, isCurrent: isCurrent)
+        }
         let target: OpenTarget
         do {
             if let pane = Self.settingsPanes[name] {

@@ -463,7 +463,7 @@ public final class ClientSession {
 
     /// What this client tells the brain it can do.
     var capabilities: [String] {
-        var c = Freefall.capabilities
+        var c = Freefall.capabilities + ["window.focus"]
         if overlay != nil {
             c.append("say.stream")  // the bubble shows a say line's words as they stream
             c.append("draw")
@@ -2569,7 +2569,8 @@ public final class ClientSession {
                 return
             }
             let out = backend.execute(command, mapping: mapping, confirmed: cmd.confirmed == true,
-                                      localMenu: cmd.local_menu == true, activate: cmd.activate == true)
+                                      localMenu: cmd.local_menu == true, activate: cmd.activate == true,
+                                      isCurrent: { self.generation == ticket })
             DispatchQueue.main.async {
                 guard self.generation == ticket else { return }
                 // The one Background line that changes what the keyboard reaches.
