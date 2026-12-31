@@ -324,7 +324,7 @@ To run the brain yourself (another port, a remote machine, your own keys from th
 freefall serve --provider openrouter:openai/gpt-6.1-terra --decider openai:gpt-6-luna
 ```
 
-For hands-free commands on macOS, choose **Show floating mic** in the menu-bar menu or use the pop-out button beside the request field. Click **Mic off** to listen. Pause between requests and Freefall runs them in order. Say “stop” to interrupt the current action and discard waiting requests. Click the mic again to turn off listening. During a task, the panel shows **Stop**, which ends the task and voice capture. The gear opens Settings. The panel starts at the top right of each display. Drag it from anywhere to save a position on that display. Changing modes or restarting Freefall turns the microphone off.
+For hands-free commands on macOS, choose **Show floating mic** in the menu-bar menu or use the pop-out button beside the request field. Click the slashed mic to listen. Pause between requests and Freefall runs them in order. Say “stop” to interrupt the current action and discard waiting requests. Click the mic again to turn off listening. During a task, the panel shows a square stop button that ends the task and voice capture. The gear opens Settings. The panel starts at the top right of each display. Drag it from anywhere to save a position on that display. Changing modes or restarting Freefall turns the microphone off.
 
 The floating mic checks each transcript locally for a command before adding it to task history. Say “Open Calculator” or “Next tab” directly. For a question or a follow-up that sounds like conversation, address Freefall by name, for example “Freefall, what about the second one?”
 
