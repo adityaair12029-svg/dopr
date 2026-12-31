@@ -105,15 +105,34 @@ def test_explicit_address_can_change_only_the_port():
     assert result.status == "done"
 
 
-def test_a_scheme_less_address_bar_reports_the_port_and_can_recover():
-    def field(port, page):
-        return dict(ICON, n=1, role="field", title="Address and search bar", value=f"127.0.0.1:{port}/{page}")
+def address_bar(port, page):
+    return dict(ICON, n=1, role="field", title="Address and search bar", value=f"127.0.0.1:{port}/{page}")
 
+
+@pytest.mark.parametrize(
+    "start,port,page,verified",
+    [
+        ("bad", 8443, "other", False),
+        ("65536", 9443, "guide", False),
+        ("bad", 8443, "guide", True),
+    ],
+)
+def test_a_bad_starting_port_does_not_hide_the_destination(start, port, page, verified):
+    result, _, _ = run(
+        "Open http://127.0.0.1:8443/guide in this browser",
+        ['press #2\ndone "Opened."\n'],
+        [address_bar(start, "home"), LINK],
+        [[address_bar(port, page)]],
+    )
+    assert (result.status == "done") is verified
+
+
+def test_an_address_bar_without_a_scheme_reports_the_port_and_can_recover():
     result, calls, _ = run(
         "Open http://127.0.0.1:8443/guide in this browser",
         ["press #2\n", "press #3\n", 'done "Opened."\n'],
-        [field(9443, "home"), LINK],
-        [[field(9443, "guide"), dict(LINK, n=3, title="Current guide")], [field(8443, "guide")]],
+        [address_bar(9443, "home"), LINK],
+        [[address_bar(9443, "guide"), dict(LINK, n=3, title="Current guide")], [address_bar(8443, "guide")]],
     )
     assert result.status == "done" and len(calls) >= 2
     assert any(t.command == "press #3" for t in result.timings)

@@ -709,7 +709,12 @@ def navigation_reason(brain: loop.Brain) -> str | None:
     # have a baseline, a missing read after the action still blocks done.
     before = (action or lines[-1]).table
     scheme, address, target_port = explicit_address(brain.task or "") or (None, None, None)
-    old, old_port = _active_page(list(before.elements.values()), scheme) if before else (("", ""), None)
+    previous = list(before.elements.values()) if before else []
+    old, old_port = _active_page(previous, scheme)
+    if scheme and previous and not old[0]:
+        # An invalid port in the starting bar must not erase a readable
+        # host and path and thereby skip the destination check altogether.
+        old = active_page(previous)
     if not any(old):
         return None
     if action is None:
