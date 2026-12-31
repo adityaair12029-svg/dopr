@@ -445,3 +445,40 @@ fn a_brain_this_launch_did_not_start_is_named_unverified() {
         "{out:?}"
     );
 }
+
+#[test]
+fn all_replies_from_one_text_request_reach_both_clients() {
+    use freefall_client_core::runner::{parse_args, run};
+    let Some(b) = brain() else { return };
+    let text = "1. show a dry run\n2. show a dry run again\n3. show a final dry run";
+    let args = parse_args(&["--fake", "--brain", &b.url, "--text", text].map(String::from)).unwrap();
+    let counts = ["freefall-linux/0.6", "freefall-windows/0.6"].map(|name| {
+        let (backends, h) = fakes::backends(None);
+        let lines = run(name, &args, backends).unwrap();
+        assert!(h.posted.borrow().is_empty());
+        lines.iter().filter(|line| line.starts_with("say: ")).count()
+    });
+    assert_eq!(counts, [3, 3]);
+}
+
+#[test]
+fn a_question_stops_the_rest_of_the_list() {
+    use freefall_client_core::runner::{RunHooks, parse_args, run_with_output};
+    let Some(b) = start_brain(None, Some("clients/core/tests/list_question.txt")) else {
+        return;
+    };
+    let text = "1. set a reminder\n2. open Notes\n3. open Calendar\nkeep going if one fails";
+    let args = parse_args(&["--fake", "--brain", &b.url, "--text", text].map(String::from)).unwrap();
+    let (backends, h) = fakes::backends(None);
+    let mut lines = Vec::new();
+    let outcome = run_with_output("freefall-linux/0.6", &args, backends, RunHooks::fake(), |line| {
+        lines.push(line)
+    });
+    assert_eq!(outcome, Err("task stopped".into()), "{lines:?}");
+    assert_eq!(lines.iter().filter(|line| line.starts_with("say: ")).count(), 1);
+    assert!(
+        lines.iter().any(|line| line.contains("asked you a question")),
+        "{lines:?}"
+    );
+    assert!(h.posted.borrow().is_empty());
+}

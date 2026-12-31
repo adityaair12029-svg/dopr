@@ -480,28 +480,66 @@ pub fn log_lines(prefix: &str, log: impl IntoIterator<Item = String>) -> Vec<Str
         .collect()
 }
 
-/// The task this run's request became: the first task the brain announces
-/// after the request that the user started. A task the model added while it
-/// planned (`task add ...`) is never it, so its done does not end the run.
-/// A brain that sends no origin: the first task announced, as before.
+/// A single --text can start a list. The server announces its user
+/// tasks in order before the first item ends. Model-added tasks may stay
+/// queued indefinitely and never belong to this request.
 #[derive(Default)]
-struct OwnTask(Option<serde_json::Value>);
+struct RequestTasks {
+    // Task ID and whether the latest update was terminal.
+    pending: std::collections::VecDeque<(serde_json::Value, bool)>,
+    collecting: bool,
+    stopped: bool,
+}
 
-impl OwnTask {
-    /// Whether `t` is the request's own task (and remember it if it is the first).
-    fn is_own(&mut self, t: &crate::protocol::TaskUpdated) -> bool {
-        match &self.0 {
-            Some(id) => *id == t.task_id,
-            None if t.origin.as_deref() == Some("model") => false,
-            None => {
-                self.0 = Some(t.task_id.clone());
-                true
-            }
+impl RequestTasks {
+    fn update(&mut self, t: crate::protocol::TaskUpdated) -> Option<Result<(), String>> {
+        let origin = t.origin.as_deref();
+        if origin == Some("model") {
+            return None;
         }
+        let ended = match t.state.as_str() {
+            "done" | "stopped" => true,
+            "active" | "queued" => false,
+            _ => return None,
+        };
+        if let Some((_, finished)) = self.pending.iter_mut().find(|(id, _)| *id == t.task_id) {
+            *finished = ended;
+        } else {
+            if self.pending.is_empty() {
+                // Older brains omit origin. Follow just the first ID as before.
+                self.collecting = origin == Some("user");
+            } else if !self.collecting || origin != Some("user") || t.state != "queued" {
+                return None;
+            }
+            if self.pending.len() >= 20 {
+                // MAX_ITEMS in tasks/queue.py.
+                return Some(Err("too many tasks in one request".into()));
+            }
+            self.pending.push_back((t.task_id, ended));
+        }
+        if !ended {
+            return None;
+        }
+        self.collecting = false;
+        // A list may continue after a failure, but its exit must still fail.
+        self.stopped |= t.state == "stopped";
+        // A planner can finish a later item and activate it again. The
+        // server skips it only if it is still done when its turn comes.
+        while self.pending.front().is_some_and(|(_, finished)| *finished) {
+            self.pending.pop_front();
+        }
+        if !self.pending.is_empty() {
+            return None;
+        }
+        Some(if self.stopped {
+            Err("task stopped".into())
+        } else {
+            Ok(())
+        })
     }
 }
 
-/// Answer the brain until the request's own task ends. `Ok` when it is done
+/// Answer the brain until the request's tasks end. Ok when all are done
 /// or the user pressed Esc twice (their own stop, reported as a line); an
 /// error when the brain stopped it or `budget` ran out. Another task's done
 /// or stop never ends the run. Polls take the remaining budget, so a huge
@@ -521,7 +559,7 @@ fn wait_for_task_watching<T: Transport>(
     let mut response: Option<Duration> = None;
     let mut regular = PERIOD;
     let mut last_frame = Duration::ZERO;
-    let mut own = OwnTask::default();
+    let mut tasks = RequestTasks::default();
     loop {
         let now = elapsed();
         let remaining = budget.saturating_sub(now);
@@ -546,11 +584,11 @@ fn wait_for_task_watching<T: Transport>(
             return Ok(()); // Esc twice while a batch ran
         }
         match event {
-            Some(BrainEvent::TaskUpdated(t)) if own.is_own(&t) => match t.state.as_str() {
-                "done" => return Ok(()),
-                "stopped" => return Err("task stopped".into()),
-                _ => {}
-            },
+            Some(BrainEvent::TaskUpdated(t)) => {
+                if let Some(outcome) = tasks.update(t) {
+                    return outcome;
+                }
+            }
             // The brain refused the request before any task existed: no task
             // will ever end, so stop now with its words instead of waiting
             // out --seconds and saying "timed out".
@@ -1372,39 +1410,40 @@ mod tests {
         check(&["active", "done"], 2, Ok(()), 2);
     }
 
-    #[test]
-    fn only_the_requests_own_task_ends_the_run() {
+    fn task_updates(events: &[serde_json::Value], error: Option<(&str, &str)>) -> Result<(), String> {
         use crate::protocol::{encode, ev};
         use crate::transport::mem_pair;
-        use serde_json::{Value, json};
+        use serde_json::json;
 
-        // Each event: (task_id, state, origin). A model task ("task add ...")
-        // can go done while the user's request still runs.
-        let run = |events: &[Value], error: Option<(&str, &str)>| {
-            let (transport, mut brain) = mem_pair();
-            let mut c = Client::new(ClientConfig::new("test"), transport, fakes::backends(None).0);
-            let created = json!({"session": "s_1", "brain": "test"});
+        let (transport, mut brain) = mem_pair();
+        let mut c = Client::new(ClientConfig::new("test"), transport, fakes::backends(None).0);
+        let created = json!({"session": "s_1", "brain": "test"});
+        brain
+            .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created))
+            .unwrap();
+        c.start(Duration::from_secs(1)).unwrap();
+        let mut seq = 2;
+        for task in events {
             brain
-                .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created))
+                .send_text(encode(ev::TASK_UPDATED, Some("s_1"), 1.0, seq, task))
                 .unwrap();
-            c.start(Duration::from_secs(1)).unwrap();
-            let mut seq = 2;
-            for task in events {
-                brain
-                    .send_text(encode(ev::TASK_UPDATED, Some("s_1"), 1.0, seq, task))
-                    .unwrap();
-                seq += 1;
-            }
-            if let Some((code, message)) = error {
-                let e = json!({"code": code, "message": message});
-                brain.send_text(encode(ev::ERROR, Some("s_1"), 1.0, seq, &e)).unwrap();
-            }
-            // The clock stands still for more reads than there are events,
-            // then the budget runs out.
-            let budget = Duration::from_secs(30);
-            let mut clock = std::iter::repeat_n(Duration::ZERO, 2 * events.len() + 4);
-            wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget))
-        };
+            seq += 1;
+        }
+        if let Some((code, message)) = error {
+            let e = json!({"code": code, "message": message});
+            brain.send_text(encode(ev::ERROR, Some("s_1"), 1.0, seq, &e)).unwrap();
+        }
+        // The clock stands still for more reads than there are events,
+        // then the budget runs out.
+        let budget = Duration::from_secs(30);
+        let mut clock = std::iter::repeat_n(Duration::ZERO, 2 * events.len() + 4);
+        wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget))
+    }
+
+    #[test]
+    fn only_the_requests_own_task_ends_the_run() {
+        use serde_json::json;
+        let run = task_updates;
         let user = |id: u64, state: &str| json!({"task_id": id, "state": state, "title": "t", "origin": "user"});
         let model = |id: u64, state: &str| json!({"task_id": id, "state": state, "title": "m", "origin": "model"});
         let bare = |id: u64, state: &str| json!({"task_id": id, "state": state, "title": "t"});
@@ -1441,11 +1480,85 @@ mod tests {
             Err(TASK_TIMEOUT.into())
         );
         // A brain that sends no origin: the first task announced, as before.
+        assert_eq!(
+            run(&[bare(1, "active"), bare(2, "queued"), bare(1, "done")], None),
+            Ok(())
+        );
         assert_eq!(run(&[bare(1, "active"), bare(1, "done")], None), Ok(()));
         assert_eq!(
             run(&[bare(1, "active"), bare(2, "done")], None),
             Err(TASK_TIMEOUT.into())
         );
+    }
+
+    // The server publishes one request's IDs in list order. Titles can repeat.
+    fn run_list(updates: &[(u64, &str, &str)]) -> Result<(), String> {
+        let events: Vec<_> = updates
+            .iter()
+            .map(|(id, state, origin)| {
+                serde_json::json!({
+                    "task_id":id,"state":state,"origin":origin,"title":"same"
+                })
+            })
+            .collect();
+        task_updates(&events, None)
+    }
+
+    #[test]
+    fn task_list_tracks_only_queued_user_items_and_keeps_partial_failure() {
+        let mut items = [
+            (1, "active", "user"),
+            (2, "queued", "user"),
+            (9, "queued", "model"),
+            (1, "done", "user"),
+            (1, "done", "user"), // a note publishes the terminal state again
+            (2, "active", "user"),
+            (3, "queued", "user"), // too late to belong to this request
+            (9, "stopped", "model"),
+            (2, "done", "user"),
+        ];
+        assert_eq!(run_list(&items[..8]), Err(TASK_TIMEOUT.into()));
+        assert_eq!(run_list(&items), Ok(()));
+        items[8].1 = "stopped";
+        assert_eq!(run_list(&items), Err("task stopped".into()));
+        items[8].1 = "done";
+        items[3].1 = "stopped"; // keep going if one fails
+        assert_eq!(run_list(&items[..4]), Err(TASK_TIMEOUT.into()));
+        assert_eq!(run_list(&items), Err("task stopped".into()));
+    }
+
+    #[test]
+    fn task_list_distinguishes_a_reactivated_sibling_from_a_past_item() {
+        // While running 1, the planner marks 2 done and then activates it.
+        // The server will run 2 after 1, even though 2 sent a done already.
+        let events = [
+            (1, "active", "user"),
+            (2, "queued", "user"),
+            (2, "done", "user"),
+            (1, "queued", "user"),
+            (2, "active", "user"),
+            (1, "done", "user"),
+            (1, "active", "user"), // 1 won't run again
+            (2, "queued", "user"),
+            (2, "done", "user"),
+        ];
+        assert_eq!(run_list(&events[..6]), Err(TASK_TIMEOUT.into()));
+        assert_eq!(run_list(&events), Ok(()));
+        // If 2 stays done, the server skips it.
+        let skipped = [events[0], events[1], events[2], events[5]];
+        assert_eq!(run_list(&skipped), Ok(()));
+    }
+
+    #[test]
+    fn task_list_counts_each_id_once_at_the_limit() {
+        let mut items = vec![(1, "active", "user")];
+        items.extend((2..=20).map(|i| (i, "queued", "user")));
+        items.push((20, "queued", "user"));
+        let mut too_many = items.clone();
+        too_many.push((21, "queued", "user"));
+        assert_eq!(run_list(&too_many), Err("too many tasks in one request".into()));
+        items.extend((1..=20).map(|i| (i, "done", "user")));
+        assert_eq!(run_list(&items), Ok(()));
     }
 
     // A transport on the runner's clock. A read advances to the next event
