@@ -602,6 +602,7 @@ _OPEN_WEB = re.compile(r"\bopen\s+(?:(?:the|a|an)\s+)?(.+)", re.I)
 _OPEN_KIND = re.compile(r"\b(?:file|page|link|article|website|url)\b", re.I)
 _NAV_UNREAD = "the active browser URL or page title could not be compared after the action"
 _NAV_SAME = "the active browser URL and page title did not change after the action"
+_NAV_PORT = "the browser is on "
 _NAV_WRONG = "the changed browser URL or page title does not name the requested destination"
 
 
@@ -623,25 +624,37 @@ def open_target(task: str) -> str | None:
     return phrase.strip(" \"'`“”‘’.!?").casefold() or ""
 
 
-def explicit_address(task: str) -> str | None:
-    """The host and path of an http(s) address the task opens ("open
-    https://docs.example.org/team/guide"), in the form active_page reads:
-    lower-case host with no www., decoded path, no trailing slash, query or
-    fragment. None for a named destination or no open."""
+def _page_address(url: str, requested_scheme: str | None) -> tuple[str, int | None]:
+    """Keep a non-default port separate from the host (including IPv6).
+    An address bar without a scheme inherits the one in the request."""
     from urllib.parse import unquote, urlsplit
 
+    try:
+        page = urlsplit(url if "://" in url else f"{requested_scheme or 'https'}://{url}")
+        host = page.hostname
+        if page.scheme not in ("https", "http") or not host or page.username:
+            return "", None
+        port = page.port if requested_scheme else None
+    except ValueError:
+        return "", None
+    default = 443 if page.scheme == "https" else 80
+    return host + unquote(page.path).rstrip("/"), None if port == default else port
+
+
+def explicit_address(task: str) -> tuple[str, str, int | None] | None:
+    """The requested scheme, normalized host and path, and any non-default
+    port. Keep an empty key for an unreadable URL so a title cannot prove it."""
     m = _OPEN_WEB.search(task or "")
     url = re.match(r"https?://[^\s]+", m[1], re.I) if m else None
     if not url:
         return None
-    try:
-        page = urlsplit(url[0].rstrip(".,;:!?)\"'”’"))
-        host = page.hostname
-    except ValueError:
-        return None
-    if not host or page.username:
-        return None
-    return _address_key(host + unquote(page.path).rstrip("/"))
+    scheme = url[0].partition(":")[0].casefold()
+    address, port = _page_address(url[0].rstrip(".,;:!?)\"'”’"), scheme)
+    return scheme, _address_key(address), port
+
+
+def _port_name(port: int | None) -> str:
+    return "the default port" if port is None else f"port {port}"
 
 
 def _address_key(address: str) -> str:
@@ -649,31 +662,30 @@ def _address_key(address: str) -> str:
 
 
 def active_page(rows: list[dict]) -> tuple[str, str]:
+    # A port number is not a word in a named page's title or path.
+    return _active_page(rows, None)[0]
+
+
+def _active_page(rows: list[dict], scheme: str | None) -> tuple[tuple[str, str], int | None]:
     """Only the focused browser window, or a single unambiguous address
     and web area on older clients. Never a link, background tab or query."""
-    from urllib.parse import unquote, urlsplit
     from ..safety.gate import browser_address_bar
 
     visible = [r for r in rows if not r.get("covered") and not r.get("offscreen")]
     bars = [r for r in visible if r.get("page_rect")]
     if bars:
         if len(bars) != 1:
-            return "", ""
+            return ("", ""), None
         url, title = bars[0].get("page_url"), bars[0].get("page_title")
     else:
         addresses = [r.get("value") for r in visible if browser_address_bar(r, marked=False)]
         titles = [r.get("title") or r.get("label") for r in visible if r.get("role") in ("AXWebArea", "webarea")]
         url = addresses[0] if len(addresses) == 1 else ""
         title = titles[0] if len(titles) == 1 else ""
-    address = ""
+    address, port = "", None
     if isinstance(url, str) and url and " " not in url:
-        try:
-            page = urlsplit(url if "://" in url else "https://" + url)
-            if page.scheme in ("https", "http") and page.hostname and not page.username:
-                address = page.hostname + unquote(page.path).rstrip("/")
-        except ValueError:
-            pass
-    return address, _flat(str(title or ""))
+        address, port = _page_address(url, scheme)
+    return (address, _flat(str(title or ""))), port
 
 
 def navigation_reason(brain: loop.Brain) -> str | None:
@@ -696,7 +708,8 @@ def navigation_reason(brain: loop.Brain) -> str | None:
     # A browser name alone gives no starting page to compare. Once we
     # have a baseline, a missing read after the action still blocks done.
     before = (action or lines[-1]).table
-    old = active_page(list(before.elements.values())) if before else ("", "")
+    scheme, address, target_port = explicit_address(brain.task or "") or (None, None, None)
+    old, old_port = _active_page(list(before.elements.values()), scheme) if before else (("", ""), None)
     if not any(old):
         return None
     if action is None:
@@ -710,18 +723,20 @@ def navigation_reason(brain: loop.Brain) -> str | None:
     rows = rows_after_input(brain)
     if rows is None or frame is None or not brain._shows_last_input(frame):
         return _NAV_UNREAD
-    new = active_page(rows)
+    new, port = _active_page(rows, scheme)
     pairs = [(a, b) for a, b in zip(old, new) if a and b]
     if not pairs:
         return _NAV_UNREAD
+    if address and _address_key(new[0]) == address and port != target_port:
+        return f"{_NAV_PORT}{_port_name(port)} instead of {_port_name(target_port)}"
     changed = [b for a, b in pairs if a != b]
-    if not changed:
+    if not changed and old_port == port:
         return _NAV_SAME
-    if (address := explicit_address(brain.task or "")) is not None:
-        # An explicit address names one page: its host and its path in
+    if address is not None:
+        # An explicit address names one page: its host, port and path in
         # order. A title or an address that holds the same words elsewhere
         # (another host, a reversed path, a subpage) is another page.
-        if not new[0]:
+        if not address or not new[0]:
             return _NAV_UNREAD
         return None if _address_key(new[0]) == address else _NAV_WRONG
     words = set(re.findall(r"[^\W_]+", target.casefold()))
@@ -1327,6 +1342,11 @@ def feedback(why: str) -> str:
         return "Inspect the Home folder in Finder for dotfiles. Do not repeat the toggle without checking its state."
     if why in (_DIRTY, _READBACK, _SAVE_UNKNOWN):
         return f"Save is not confirmed: {why}. Check the active file, the requested edit and any save dialog."
+    if why.startswith(_NAV_PORT):
+        return (
+            f"Navigation is not confirmed: {why}. The same path can lead to a different service. "
+            "Use another link, bookmark or tab for the requested port and check the address bar."
+        )
     if why in (_NAV_UNREAD, _NAV_SAME, _NAV_WRONG):
         return f"Navigation is not confirmed: {why}. Open the target itself and check the active address or title."
     if why.startswith("the window lists search results"):

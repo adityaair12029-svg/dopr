@@ -66,6 +66,64 @@ def test_explicit_address_allows_harmless_normalization(dest):
     assert open_url(dest) == "done"
 
 
+@pytest.mark.parametrize(
+    "target,observed,done",
+    [
+        ("https://docs.example.org:8443", "https://docs.example.org:8443", True),
+        ("https://docs.example.org:8443", "https://docs.example.org:9443", False),
+        ("https://docs.example.org:8443", "https://docs.example.org", False),
+        ("https://docs.example.org", "https://docs.example.org:8443", False),
+        ("https://docs.example.org:443", "https://docs.example.org", True),
+        ("http://docs.example.org", "http://docs.example.org:80", True),
+        ("https://docs.example.org", "https://docs.example.org:80", False),
+        ("http://docs.example.org:443", "http://docs.example.org", False),
+        ("http://docs.example.org:80", "docs.example.org:80", True),
+        ("http://docs.example.org:443", "docs.example.org:443", True),
+        ("https://docs.example.org:8443", "docs.example.org:9443", False),
+        ("https://[2001:db8::1]:8443", "https://[2001:db8::1]:8443", True),
+        ("https://[2001:db8::1]:8443", "https://[2001:db8::1]:9443", False),
+        ("https://[2001:db8::1]:8443", "https://[2001:db8::1:8443]", False),
+        ("https://docs.example.org:bad", "https://docs.example.org", False),
+        ("https://docs.example.org", "https://docs.example.org:65536", False),
+    ],
+)
+def test_explicit_address_compares_nondefault_ports(target, observed, done):
+    url = target + "/team/guide"
+    task = f"Open {url} in Safari"
+    assert (open_url(observed + "/team/guide", title=url, task=task) == "done") is done
+
+
+def test_explicit_address_can_change_only_the_port():
+    start = "https://docs.example.org:9443/team/guide"
+    target = "https://docs.example.org:8443/team/guide"
+    result, _, _ = run(
+        f"Open {target} in Safari",
+        ['press #2\ndone "Opened."\n'],
+        [bar(start, "Team guide"), LINK],
+        [[bar(target, "Team guide")]],
+    )
+    assert result.status == "done"
+
+
+def test_a_scheme_less_address_bar_reports_the_port_and_can_recover():
+    def field(port, page):
+        return dict(ICON, n=1, role="field", title="Address and search bar", value=f"127.0.0.1:{port}/{page}")
+
+    result, calls, _ = run(
+        "Open http://127.0.0.1:8443/guide in this browser",
+        ["press #2\n", "press #3\n", 'done "Opened."\n'],
+        [field(9443, "home"), LINK],
+        [[field(9443, "guide"), dict(LINK, n=3, title="Current guide")], [field(8443, "guide")]],
+    )
+    assert result.status == "done" and len(calls) >= 2
+    assert any(t.command == "press #3" for t in result.timings)
+    assert "port 9443 instead of port 8443" in calls[1]["messages"][-1].content
+
+
+def test_port_number_does_not_name_a_page():
+    assert open_url("https://docs.example.org:8443/team/guide", task="Open the 8443 page") != "done"
+
+
 def test_explicit_address_is_not_proved_by_a_matching_title_alone():
     assert open_url("https://docs.example.org/blog", title="Team guide docs example org") != "done"
 
