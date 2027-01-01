@@ -535,6 +535,7 @@ point "Click the \"Apply\" button"   (pointer lane, when configured)
 press #N            type #N "text"      focus #N             (accessibility element N)
 open "Safari"       open "Downloads"                        (open an app or a folder)
 open "https://example.com"   open "mailto:hello@example.com"  (Mac app, web page or mail draft)
+quit "Name"                                                  (request a normal app quit on macOS)
 point X Y ["label"] | point #N ["label"]                     (Guide mode: show, never act)
 circle X Y R        arrow X1 Y1 X2 Y2   highlight X Y W H    clear   (ink on the overlay)
 ```
@@ -555,6 +556,8 @@ circle X Y R        arrow X1 Y1 X2 Y2   highlight X Y W H    clear   (ink on the
 | again, a little more | repeats the last scroll (or half of it) within 15 seconds |
 
 On macOS, `open` can use an app's localized display name even when the Mac uses a different language. After trying filenames and running apps, Freefall checks names and bundle identifiers in the usual Applications folders. A translated name never wins over another app's filename, bundle identifier or Info.plist name. If several installed apps match at the same level, nothing opens: use the exact filename or the bundle identifier. In Private mode, `open` still opens only the shared app, whichever of its names you use.
+
+In Background and Drive on macOS, `quit "Name"` first asks you to confirm, even when confirmations are off. Only after you approve does it ask one running app to quit normally. A client with no confirmation panel cannot quit an app. Use its exact display name, filename or bundle identifier. Freefall refuses ambiguous matches and respects the session’s app restriction. It waits up to three seconds for the app to exit. If a save prompt appears or the app stays open, the task stops so you can decide what to do. Freefall never force-quits the app. Dry-run only checks the target, and Guide refuses the command.
 
 Coordinates are screenshot pixels; the executor maps them to screen points. When the app limits itself to one target app, each turn also lists that app's accessibility elements as `#N`, and the model can act on an element by its number instead of guessing pixels. The app checks the element again right before acting and refuses if it changed.
 

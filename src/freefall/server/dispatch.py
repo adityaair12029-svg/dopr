@@ -260,7 +260,10 @@ class WireGate(SafetyGate):
             what = verdict.reason
         # Credentials, a signature, a payment or a second send: say which, it
         # asks even with confirmations off.
-        if verdict.force and verdict.reason != target and not said:
+        if cmd.verb == "quit":
+            # The Mac binds its one-shot approval to this exact command line.
+            what = cmd.raw
+        elif verdict.force and verdict.reason != target and not said:
             what += f" ({verdict.reason})"
         live = getattr(s, "live", None)
         if live is not None and hasattr(live, "enter_safety_pause"):
@@ -472,6 +475,8 @@ class WireSink(Executor):
                 if not await s.wait_for_frame_meta(frame, latest) or s.ring.newest() is not latest:
                     return ExecResult(cmd, error="stale_target")
         mode = self.item_mode()
+        if cmd.verb == "quit" and mode != "dry-run" and cmd.args.get("confirmed") is not True:
+            return ExecResult(cmd, error="quit_unconfirmed")
         try:
             s.validate_mode(mode)  # Drive asks for the app's consent (drive_consent) here too
         except ValueError:
@@ -657,7 +662,7 @@ RECOVERY_HINTS = {
     "inside one of its windows first; system-wide shortcuts such as Spotlight do not work here.",
     "open_not_found": "no app or folder has that name on this computer. Use the exact app name, or do the job "
     "in an app that is already open.",
-    "off_target_app": "this session is limited to one app, so another app or a folder cannot be opened. Do the "
+    "off_target_app": "this session is limited to one app, so actions on other apps or folders are blocked. Do the "
     "task inside the shared app, or tell the user with say what you need them to share.",
     # Mac, Background mode: a click in a Chrome or Electron page that found
     # nothing with a press action; nothing was posted.

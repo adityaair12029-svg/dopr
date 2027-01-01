@@ -347,6 +347,7 @@ public final class ClientSession {
         let known = atFrame.compactMap { $0 }
         return !known.isEmpty && known.allSatisfy { $0 == now }
     }
+    private var quitApproval = QuitApproval()
     var seenCmds = SeenCommands()  // each cmd_id runs once per session
     var readingFocus = false
     var stateTimer: Timer?
@@ -522,6 +523,7 @@ public final class ClientSession {
         overlay?.model.onStop = { [weak self] in self?.userStop() }
         overlay?.model.onLog = { [weak self] line in self?.events.log(line) }
         overlay?.model.onConfirm = { [weak self] id, ok in
+            self?.quitApproval.answered(id: id, approved: ok)
             self?.send(EventType.confirmReply, ConfirmReply(confirmID: id, approved: ok))
         }
         overlay?.drawing.store.onEvent = { [weak self] e in
@@ -2104,6 +2106,7 @@ public final class ClientSession {
             guard !brainVerified else { return }  // one per session
             if let c = try? env.payload(SessionCreated.self), created(c) {
                 sessionID = c.session
+                quitApproval = QuitApproval()
                 seenCmds.reset()  // a new session numbers its commands from 1 again
                 events.connected(c)
             }
@@ -2251,12 +2254,15 @@ public final class ClientSession {
     }
 
     func confirm(_ r: ConfirmRequest) {
+        quitApproval = QuitApproval()
         if let o = overlay {
+            quitApproval.pending = r
             o.model.requestConfirm(id: r.confirm_id, summary: r.summary,
                                    countdown: Self.confirmWait(requested: r.countdown_s, limit: confirmCountdown))
             o.presentConfirmation()
         } else {
-            let ok = config.autoConfirm ?? false
+            // A named quit requires a person, even with --confirm yes.
+            let ok = config.autoConfirm == true && CommandParser.parse(r.summary)?.command?.verb != "quit"
             events.log("confirmation \(public: ok ? "approved" : "denied") by --confirm policy")
             send(EventType.confirmReply, ConfirmReply(confirmID: r.confirm_id, approved: ok))
         }
@@ -2467,6 +2473,16 @@ public final class ClientSession {
             if case .rejected(let r)? = parsed?.result { reason = r }
             finish(cmd, ExecOutcome(ok: false, error: "bad_command: \(reason)", via: "none"))
             return
+        }
+        if case .quit = command {
+            guard backend.mode == .dryRun || quitApproval.consume(cmd) else {
+                finish(cmd, ExecOutcome(ok: false, error: "quit_unconfirmed", via: "none"))
+                return
+            }
+            guard !privateUnbound else {
+                finish(cmd, ExecOutcome(ok: false, error: "off_target_app", via: "none"))
+                return
+            }
         }
         // Drive with no shared app: Freefall in front would take this line's
         // keys or clicks. Give the keyboard back to the user's app first.
@@ -2934,6 +2950,20 @@ public final class ClientSession {
 
     func finish(_ cmd: WireCommand, _ out: ExecOutcome) {
         guard inFlight?.cmd_id == cmd.cmd_id else { return }  // NACKed meanwhile
+        // NSRunningApplication updates on the main run loop. Leave both
+        // queues free for stop and cancel while a save sheet may be open.
+        if let exited = out.quitCheck, !exited() {
+            guard let t = out.postedAt, clock.now() - t < 3 else {
+                finish(cmd, ExecOutcome(ok: false, error: "quit_pending", via: out.via))
+                return
+            }
+            let ticket = generation
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+                guard let self, self.generation == ticket else { return }
+                self.finish(cmd, out)
+            }
+            return
+        }
         inFlight = nil
         waitingOn = nil
         busy = !queue.isEmpty
@@ -2979,6 +3009,7 @@ public final class ClientSession {
 
     /// Cancel pending work, release held input, tell the brain.
     func halt(nack scope: NackScope?) {
+        quitApproval = QuitApproval()
         let interruptPlan = scope == .userInput && config.interruptsOnInput && planning && !takeoverPending
         planning = false
         overlay?.model.cancelPreview()  // nothing previewed runs after a stop

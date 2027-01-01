@@ -162,6 +162,7 @@ _MAC_OPEN_LINES = """- Use menu "File > Save" for an exact app menu path (two or
 - To reach another window of the same app, press cmd+grave (cmd and the ` key) to cycle its windows, or search the menus with cmd+shift+/ for the window's name.
 - In Notes, cmd+a selects the whole note: to add text, press cmd+down to reach the end of the note, then type. Never press cmd+a before typing into a note unless the task asks to replace all of it.
 - For a task that names a time in a video (skip to 2 minutes), pick a result whose length, shown on its thumbnail, is longer than that time.
+- To quit an app at the user's request, use quit "Name" with the exact name or bundle identifier. The user always confirms. Wait for exit, never force quit or dismiss a save prompt. Closing a window is a different task.
 - Prefer keyboard shortcuts inside an app: cmd+l focuses a browser address bar, cmd+t opens a new tab, cmd+n a new window or document."""
 # The Finder line names element numbers; a turn without an element table has
 # none, so its prompt gets the same route by sight (system_prompt). The
@@ -179,6 +180,7 @@ FINDER_WITHOUT_ELEMENTS = (
 )
 OPEN_COMMAND_LINE = (
     'open "https://example.com" or open "mailto:user@example.com" (draft only, never sends; encode spaces as %20)\n'
+    'quit "Name"               (request a normal app quit and wait for exit)\n'
     'open "Name"               (open an app or folder, or switch to an app: open "Safari")\n'
     "copy X Y W H              (copy that part of the screenshot to the clipboard as a picture, never as text; to copy text, select it and press cmd+c)\n"
 )

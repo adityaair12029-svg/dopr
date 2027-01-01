@@ -2703,7 +2703,7 @@ WINDOWS_SAFE_COMBOS = [{"control", key} for key in ("l", "t", "f", "c", "a", "z"
     {"control", "shift", "tab"},
     {"control", "shift", "t"},
 ]
-CHECK_VERBS = {"click", "double", "drag", "type", "press", "el_press", "el_type", "open", "menu"}
+CHECK_VERBS = {"click", "double", "drag", "type", "press", "el_press", "el_type", "open", "menu", "quit"}
 # Element commands are gated like the pixel commands they replace: `press #N`
 # like a click (always risk-checked, with the element's role and name in the
 # question), `type #N "..."` like type (deny rules too). `focus #N` only moves
@@ -5433,6 +5433,8 @@ class SafetyGate:
         named focus asks even in FLOOR_RETURN_SAFE_APPS."""
         if request is not None:
             self.request = request
+        if cmd.verb == "quit":
+            return self._quit_verdict(held)
         if cmd.verb == "menu":
             targets = [{"role": "AXMenuItem", "title": title.strip()} for title in cmd.args["text"].split(">")]
             under = cmd.args["text"]
@@ -6786,7 +6788,18 @@ class SafetyGate:
     async def check(self, cmd: Command, frame: Frame | None = None, context: str = "") -> Verdict:
         return await self.finalize(cmd, await self.assess(cmd, frame, context))
 
+    def _quit_verdict(self, held: Iterable[str] = ()) -> Verdict:
+        if self.platform != "macos":
+            return Verdict("deny", "quit needs the macOS app")
+        if self.held_keys(held) or self.mouse_held(held):
+            return Verdict("deny", "release held input before quitting an app")
+        return Verdict("confirm", "quit application", force=True)
+
     def ordered_verdict(self, cmd: Command, v: Verdict) -> Verdict:
+        # A named quit needs its own yes under both profiles, even if a
+        # caller already assessed this line as safe or disabled other asks.
+        if cmd.verb == "quit" and v.action != "deny":
+            return self._quit_verdict()
         # Assessments run concurrently; this runs in command order. A line
         # assessed before earlier holds ran is checked again against the keys
         # held now, so `hold cmd` then `press delete` asks like `press

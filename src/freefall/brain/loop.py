@@ -1101,7 +1101,7 @@ def moves_focus(cmd: Command) -> bool:
     """A line after which keyboard focus may be somewhere else: the client's
     last focus report no longer counts until a newer one arrives."""
     v, a = cmd.verb, cmd.args
-    if v in ("el_focus", "el_type", "el_press", NAMED_VERB, "click", "double", "drag", "open", "type"):
+    if v in ("el_focus", "el_type", "el_press", NAMED_VERB, "click", "double", "drag", "open", "quit", "type"):
         return True
     if v in ("hold", "release"):
         # Any key but a lone modifier: arrows, Escape, letters with a held
@@ -3534,6 +3534,13 @@ class Brain:
             and (
                 self._refused_turn
                 or global_shortcut(cmd, self.cfg.platform, held=held)
+                # Cmd+Q is an ordinary app shortcut, but in Background its
+                # recipient may differ from the app the user meant to quit.
+                or (
+                    self.cfg.app_client
+                    and resolve_platform(self.cfg.platform) == "macos"
+                    and {"cmd", "q"} in shortcut_chords(cmd, held)
+                )
                 or windows_background_chord(cmd, self.cfg.platform)
             )
         ):
@@ -3994,7 +4001,7 @@ class Brain:
                     return
                 can_open = self.cfg.app_client and resolve_platform(self.cfg.platform) == "macos"
                 how = (
-                    'To launch or switch to an app write open "App Name".'
+                    'To launch or switch to an app write open "App Name". To quit it write quit "App Name".'
                     if can_open
                     else "Work inside the app you are given, or click inside one of its windows."
                 )
@@ -8909,6 +8916,10 @@ class Brain:
             ):
                 self._folder_told.add(app)
                 self.feedback.append(FOLDER_NOT_APP.format(line=cmd.as_written, name=app))
+        elif cmd.verb == "quit" and res.error is None and not self.cfg.dry_run:
+            # Open and quit can use different localizations of the same app.
+            self._opened = None
+            self._opened_kind = None
         if res.error:
             timing.extra["error"] = res.error
             self._not_run(cmd)
