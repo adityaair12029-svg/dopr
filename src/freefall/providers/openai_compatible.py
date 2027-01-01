@@ -36,13 +36,43 @@ MAX_OUTPUT_CAP = 32768
 def _is_thinking_model(model: str) -> bool:
     """Detect models that perform hidden reasoning before emitting content."""
     model_l = model.lower()
-    # Explicit reasoning/thinking tags
-    if any(tag in model_l for tag in ("reasoning", "thinking", "opus")):
-        return True
-    # Known thinking model families
-    for prefix in ("qwen3", "qwen3-vl", "glm", "deepseek-r1", "deepseek-reasoner"):
+
+    # Known thinking model families - match at start or after / or :
+    # qwen3, qwen3-vl (but not qwen2.5, qwen2.5-vl)
+    for prefix in ("qwen3", "qwen3-vl", "deepseek-r1", "deepseek-reasoner"):
         if model_l.startswith(prefix) or f"/{prefix}" in model_l or f":{prefix}" in model_l:
             return True
+
+    # GLM models (glm-4, glm-5, etc. but not glm-3)
+    # Match "glm-" at start or after / or :, then check version
+    for prefix in ("glm",):
+        # Find "glm-" as a component
+        idx = model_l.find(prefix)
+        if idx == 0 or (idx > 0 and model_l[idx - 1] in ("/", ":", "-")):
+            # Check it's followed by version number >= 4
+            after = model_l[idx + len(prefix):]
+            if after and after[0] in ("-", ""):
+                # Extract version number
+                import re
+                m = re.match(r"-?(\d+)", after)
+                if m:
+                    version = int(m.group(1))
+                    if version >= 4:
+                        return True
+                # If no version, assume it's a GLM model that might think
+                # but be conservative - only return True if explicitly glm-4+
+                # For now, require version >= 4
+
+    # Explicit reasoning/thinking/opus tags - match as word boundaries
+    # Use regex to match whole word components
+    import re
+    # Match "reasoning", "thinking", "opus" as separate components
+    # (preceded by /, :, -, _ or start; followed by /, :, -, _, end)
+    for tag in ("reasoning", "thinking", "opus"):
+        pattern = rf"(^|[-_/:]){re.escape(tag)}($|[-_/:])"
+        if re.search(pattern, model_l):
+            return True
+
     return False
 
 
