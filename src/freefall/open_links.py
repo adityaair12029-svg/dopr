@@ -41,6 +41,9 @@ MAX_LINK_CHARS = 200  # the Mac app's limit for a link (OpenTarget.linkURL)
 REFUSED = "open_scheme_refused: use an HTTP or HTTPS link or a mailto draft"
 PATH_REFUSED = "open_path_refused: open a folder on this computer, not a program, a network share or a device"
 INVALID = "open_invalid_url: check the address and encode spaces as %20"
+# Real TLDs that are first of all common file extensions. A bare name ending in
+# one is a file for the client to resolve; an explicit https:// link still opens.
+FILE_TLDS = (".zip", ".mov")
 
 
 def instant_link(name: str) -> str | None:
@@ -55,6 +58,9 @@ def instant_link(name: str) -> str | None:
     # Preserve bundle identifiers and common local names such as Notes.app.
     local = domain.lower().startswith(("com.", "org.", "net.", "io.")) and domain.count(".") >= 2
     local |= domain.lower().endswith((".app", ".exe", ".txt", ".md", ".pdf", ".docx", ".xlsx"))
+    # .zip and .mov are real TLDs, but "invoice.zip" or "clip.mov" said or
+    # typed after open is a file, never a website anyone can register.
+    local |= domain.lower().endswith(FILE_TLDS)
     # Apps whose own name is a host: zoom.us.app is the Zoom app.
     local |= domain.lower() in APP_NAMES_LIKE_HOSTS
     real = domain.rpartition(".")[2].lower() in TLDS
