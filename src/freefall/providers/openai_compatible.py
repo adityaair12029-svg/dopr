@@ -21,6 +21,41 @@ OLLAMA_PORT = 11434
 # whichever this Ollama version reads takes effect.
 OLLAMA_THINK_OFF = {"reasoning_effort": "none", "think": False}
 
+# Thinking models (qwen3, qwen3-vl, glm, deepseek-r1, etc.) spend tokens on
+# hidden reasoning before emitting visible content. Without headroom the
+# planner's 600-token budget can be exhausted by reasoning alone, yielding
+# empty content and "the planner returned no text". This mirrors the pattern
+# used by Anthropic, Gemini and OpenRouter providers.
+THINKING_HEADROOM = 2048
+# Conservative output cap for openai-compatible backends (Ollama, LM Studio,
+# vLLM, etc.). Unused headroom costs nothing; the server will refuse if
+# exceeded.
+MAX_OUTPUT_CAP = 32768
+
+
+def _is_thinking_model(model: str) -> bool:
+    """Detect models that perform hidden reasoning before emitting content."""
+    model_l = model.lower()
+    # Explicit reasoning/thinking tags
+    if any(tag in model_l for tag in ("reasoning", "thinking", "opus")):
+        return True
+    # Known thinking model families
+    for prefix in ("qwen3", "qwen3-vl", "glm", "deepseek-r1", "deepseek-reasoner"):
+        if model_l.startswith(prefix) or f"/{prefix}" in model_l or f":{prefix}" in model_l:
+            return True
+    return False
+
+
+def output_budget(model: str, max_tokens: int) -> int:
+    """Effective max_tokens for a turn of `max_tokens` visible tokens.
+
+    For thinking models, add headroom so reasoning tokens don't crowd out
+    the visible reply. Non-thinking models get exactly what was requested.
+    """
+    if _is_thinking_model(model):
+        return max(max_tokens, min(max_tokens + THINKING_HEADROOM, MAX_OUTPUT_CAP))
+    return max_tokens
+
 
 def _requires_unit_temperature(model: str) -> bool:
     # Moonshot's Kimi models (kimi-k2.5 and later, also as moonshotai/kimi-*
@@ -127,7 +162,8 @@ class OpenAICompatibleProvider:
         return h
 
     def payload(self, messages: list[Message], images: Sequence[Frame], max_tokens: int) -> dict:
-        p = build_payload(self.model, messages, images, max_tokens)
+        budget = output_budget(self.model, max_tokens)
+        p = build_payload(self.model, messages, images, budget)
         if self.think_off:
             p.update(OLLAMA_THINK_OFF)
         elif self.reasoning_effort:
