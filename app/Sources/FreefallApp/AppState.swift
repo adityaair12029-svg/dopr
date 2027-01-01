@@ -178,6 +178,7 @@ final class AppState: ObservableObject {
     }
     @Published var provider: String {
         didSet {
+            if live && provider != oldValue && (isCustom || oldValue == CustomServer.name) { endLive(notify: true) }
             defaults.set(provider, forKey: "provider")
             if !pickingFirstModel { providerPickedForMe = false }  // the user chose: never picked again
         }
@@ -196,6 +197,8 @@ final class AppState: ObservableObject {
         set { defaults.set(newValue, forKey: "providerPickedForMe") }
     }
     var pickingFirstModel = false
+    @Published var customLLM: CustomServer?
+    @Published var customSTT: CustomServer?
     @Published var driveConsent: Bool {
         didSet {
             defaults.set(driveConsent, forKey: "driveConsent")
@@ -611,6 +614,8 @@ final class AppState: ObservableObject {
         mode = DriveDefault.startMode(stored: storedMode, chosen: picked, driveConsent: d.bool(forKey: "driveConsent"))
         brainURL = d.string(forKey: "brainURL") ?? Freefall.defaultBrainURL
         allowedLANBrainHost = d.string(forKey: "allowedLANBrainHost")
+        customLLM = CustomServer.load(.llm, from: d)
+        customSTT = CustomServer.load(.stt, from: d)
         if let saved = d.string(forKey: "provider") {
             provider = saved
             model = BrainLaunch.provider(named: saved).resolvedModel(d.string(forKey: "model"))
@@ -701,13 +706,21 @@ final class AppState: ObservableObject {
             UserDefaults(suiteName: "com.apple.HIToolbox")?.array(forKey: "AppleEnabledInputSources") as? [[String: Any]])
     }
 
-    var providerSpec: String { BrainLaunch.spec(provider: provider, model: model) }
+    var providerSpec: String { BrainLaunch.spec(provider: provider, model: isCustom ? customLLM?.model ?? "" : model) }
 
     /// Voice flags for the brain we start (a brain someone else runs keeps its own).
     /// The voice is set to stay on this Mac: the Whisper server or a speech
     /// model downloaded in Settings > Voice. Live, which streams the mic, stays off.
     var voiceKeptLocal: Bool { voiceLocal || !speechModel.isEmpty }
-    var brainArguments: [String] { BrainLaunch.Voice(local: voiceLocal, language: voiceLanguage, model: speechModel).serveArguments }
+    var isCustom: Bool { provider == CustomServer.name }
+    var brainArguments: [String] {
+        var args = BrainLaunch.Voice(local: voiceLocal, language: voiceLanguage, model: speechModel).serveArguments
+        if isCustom && !firstLook {
+            args += ["--decider", "local"]
+            if !voiceKeptLocal { args += ["--stt", customSTT.map { "remote-stt:" + $0.model } ?? "off"] }
+        }
+        return args
+    }
 
     /// What the connected brain says about its speech-to-text
     /// (`session.created.voice_local`); nil before it says so or for an older brain.
@@ -761,7 +774,12 @@ final class AppState: ObservableObject {
     /// safety check), whoever the connected brain reported it uses, and the
     /// brain itself when it runs on another computer.
     func recipients(includeLive: Bool) -> [String] {
-        Disclosure.recipients(provider: provider, model: model, liveProvider: includeLive ? LiveProviders.forApp(liveProvider) : nil,
+        if isCustom {
+            var names = activeServers.map(\.recipient)
+            if voiceOn && voiceEngine == .openai && keyIsSaved("OPENAI_API_KEY") { names.append("OpenAI") }
+            return names.reduce(into: []) { if !$0.contains($1) { $0.append($1) } }
+        }
+        return Disclosure.recipients(provider: provider, model: model, liveProvider: includeLive ? LiveProviders.forApp(liveProvider) : nil,
                               openAIKey: KeychainStore.has(account: "OPENAI_API_KEY"), localBaseURL: localBaseURL,
                               voiceLocal: voiceStaysLocal, decider: deciderSpec,
                               brainSpecs: brainReportsSpecs,
@@ -806,13 +824,23 @@ final class AppState: ObservableObject {
 
     /// Who receives per-app notes (the planner, through the brain), named like the disclosure.
     var notesRecipient: String? {
+        if isCustom { return customLLM?.recipient }
         let names = [Disclosure.notesRecipient(provider: provider, model: model, localBaseURL: localBaseURL), remoteBrain]
             .compactMap { $0 }
         return names.isEmpty ? nil : Disclosure.list(names)
     }
 
     var disclosureText: String {
-        Disclosure.firstRun(recipients: shownRecipients, voiceLocal: voiceStaysOnThisMac,
+        if isCustom, let llm = customLLM {
+            var text = "Freefall sends screenshots and text to \(llm.recipient)."
+            if companion.memoryEnabled { text += " Requests can include your saved memory." }
+            if !voiceKeptLocal, let stt = customSTT {
+                text += " Speech goes to \(stt.recipient) for transcription."
+            }
+            if shownRecipients.contains("OpenAI") { text += " Spoken replies use OpenAI." }
+            return text
+        }
+        return Disclosure.firstRun(recipients: shownRecipients, voiceLocal: voiceStaysOnThisMac,
                             memoryOn: companion.memoryEnabled, provider: provider, model: model)
     }
 
@@ -903,7 +931,8 @@ final class AppState: ObservableObject {
     /// of that process only: the selected provider's, the Live model's, and
     /// OpenAI's (speech-to-text, safety checker). Read only for our own brain.
     var keyAccountsForBrain: [String] {
-        BrainLaunch.brainKeyAccounts(provider: provider, liveProvider: LiveProviders.forApp(liveProvider))
+        if isCustom { return activeServers.map { $0.account } }
+        return BrainLaunch.brainKeyAccounts(provider: provider, liveProvider: LiveProviders.forApp(liveProvider))
     }
 
     /// The brain URL as Settings > Brain checks it (plain ws:// rules).
@@ -1037,6 +1066,10 @@ final class AppState: ObservableObject {
         brainReportsSpeech = nil
         brainReportsScreenLocal = nil
         brainReportsDecider = nil
+        if isCustom && !firstLook && customLLM == nil {
+            connectionFailed("Set the LLM endpoint and model in Settings > Models.")
+            return
+        }
         // Nothing is captured or sent before the user accepted the disclosure.
         // The first look is the one exception: it captures nothing, its brain
         // runs the Demo model with no keys on this Mac (OnboardingFlow.firstLookAllowed).
@@ -1052,10 +1085,7 @@ final class AppState: ObservableObject {
         let check = brainURLCheck
         guard case .ok(let url) = check else {
             let why = BrainLaunch.refusal(check) ?? "Enter a valid ws:// or wss:// address in Settings > Brain."
-            status = .unreachable(why)
-            brainNote = why
-            failPending(why)
-            endLiveWithoutSession()
+            connectionFailed(why)
             return
         }
         if firstLook, !OnboardingFlow.firstLookAllowed(autoStartBrain: autoStartBrain, brainURL: url.absoluteString,
@@ -1067,6 +1097,10 @@ final class AppState: ObservableObject {
         status = .connecting
         let local = BrainLaunch.localEndpoint(url.absoluteString) != nil
         guard autoStartBrain, local else {
+            guard !isCustom else {
+                connectionFailed("Custom needs the local brain. Enable automatic startup and use a local brain address.")
+                return
+            }
             // Keys are never pushed to a brain we did not start. A brain on
             // another machine is always named, even while ours runs here.
             brainNote = brain.running && local ? nil : externalBrainNote
@@ -1105,13 +1139,18 @@ final class AppState: ObservableObject {
         }
     }
 
+    private func connectionFailed(_ why: String) {
+        brainNote = why
+        status = .unreachable(why)
+        failPending(why)
+        endLiveWithoutSession()
+    }
+
     /// Starts the brain we own (or finds one running), then calls `done` on
     /// the main queue; replaced in tests so no real brain starts.
     lazy var ensureBrain: (String, @escaping (BrainProcess.Outcome) -> Void) -> Void = { [unowned self] url, done in
-        let accounts = self.brainAccounts
-        let read = self.brainKeys
         self.brain.ensure(brainURL: url, providerSpec: self.brainProviderSpec, arguments: self.brainArguments,
-                          keys: { read(accounts) }, done: done)
+                          settings: self.customEnvironment, keys: self.keyReader(), done: done)
     }
 
     /// No session can open (the brain did not start, for example after a
@@ -1206,6 +1245,7 @@ final class AppState: ObservableObject {
     /// when given, else the model the user last chose for it, else its
     /// preselected model. The Demo model always runs its script.
     func modelForProvider(_ name: String, restoring previous: String? = nil) -> String {
+        if name == CustomServer.name { return customLLM?.model ?? "" }
         let option = BrainLaunch.provider(named: name)
         if option.scripted { return option.defaultModel }
         let saved = name == provider ? model : defaults.string(forKey: Self.lastModelKey(name))
@@ -1228,7 +1268,7 @@ final class AppState: ObservableObject {
     func rememberModel(_ value: String, for name: String) {
         let option = BrainLaunch.provider(named: name)
         let chosen = option.resolvedModel(value)
-        if option.scripted || chosen == ModelChoice.preselectedModel(provider: name) {
+        if name == CustomServer.name || option.scripted || chosen == ModelChoice.preselectedModel(provider: name) {
             defaults.removeObject(forKey: Self.lastModelKey(name))
         } else {
             defaults.set(chosen, forKey: Self.lastModelKey(name))
@@ -1890,6 +1930,11 @@ final class AppState: ObservableObject {
         if on == live { return }
         liveError = nil
         if !on { wantsLive = false; endLive(notify: true); return }
+        if isCustom {
+            wantsLive = false
+            overlay.model.showError("Custom supports typed requests and push to talk.")
+            return
+        }
         // Live streams the mic to its model: refused while the voice stays on
         // this Mac (the brain refuses it too), before asking for any consent.
         if voiceKeptLocal || voiceStaysLocal {
@@ -1936,6 +1981,10 @@ final class AppState: ObservableObject {
         guard !listening, !live else { return }
         if overlay.model.confirm != nil {
             overlay.presentConfirmation()
+            return
+        }
+        if isCustom && !voiceKeptLocal && customSTT == nil {
+            overlay.model.showError("Set the STT endpoint and model in Settings > Models.")
             return
         }
         guard disclosureAccepted else { needsDisclosure = true; showDisclosure(); return }
