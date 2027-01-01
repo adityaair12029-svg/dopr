@@ -1050,6 +1050,29 @@ mod tests {
     }
 
     #[test]
+    fn continued_shell_text_takes_precedence_over_agent_confirmation() {
+        let mac = Rules::new(Platform::Macos);
+        let check = |text: &str| {
+            let cmd = Command {
+                verb: "type".into(),
+                text: Some(text.into()),
+                ..Command::default()
+            };
+            mac.rule_check(&cmd, &[])
+        };
+
+        let agent = "freefall run --live --text hi";
+        assert_eq!(
+            check(agent),
+            Some(Verdict::new(Action::Confirm, "starts another Freefall agent"))
+        );
+        assert_eq!(
+            check(&format!("{agent}; su\\\r\ndo ls")),
+            Some(Verdict::new(Action::Deny, "dangerous shell text"))
+        );
+    }
+
+    #[test]
     fn changes_to_microsoft_defender_ask_on_windows_only() {
         let typed = |text: &str| Command {
             verb: "type".into(),
