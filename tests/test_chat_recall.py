@@ -1213,6 +1213,12 @@ def test_correction_after_a_period_replaces_only_its_field(
             "Which database does inventory use?",
         ),
         ("Our office location is London.", "Our office location: Rome.", "What is our office location?"),
+        ("Our project A deadline is Friday.", "Our project A due date: Sunday.", "When is the deadline for project A?"),
+        ("My project B codename is Apple.", "My project B code name：Pine.", "What is my project B codename?"),
+        ("Our project C codename is Lime.", "Our project C code-name: Plum.", "What is the code name for project C?"),
+        ("Our travel spending limit is 320.", "Our travel spending cap: 670.", "What is our travel spending limit?"),
+        ("Our sales spending cap is 310.", "Our sales spending limit: 875.", "What is our sales spending cap?"),
+        ("Our project D owner is Luna.", "Our project D owner: Sam.", "Who is the owner of project D?"),
     ],
 )
 def test_colon_correction_replaces_the_previous_value(monkeypatch, tmp_path, original, change, question):
@@ -1255,6 +1261,18 @@ def test_purging_a_colon_correction_cannot_resurrect_an_older_note():
     topic.append("next", "ok")
     topic.append("next", "ok")
     assert topic.recall.notes == ["Our budget is 360."]
+
+
+def test_due_date_question_preserves_deadline_until_a_real_correction_is_purged():
+    topic = Conversation(max_turns=1)
+    topic.recall.enabled = True
+    topic.append("Our project A deadline is Friday.", "ok")
+    topic.append("Our project A due date: what date", "ok")
+    topic.append("next", "ok")
+    assert topic.recall.notes == ["Our project A deadline is Friday."]
+    topic.append("Our project A due date: Sunday.", "ok")
+    assert topic.purge("Sunday") == 1
+    assert topic.recall.notes == []
 
 
 def test_paused_colon_correction_drops_the_old_note_without_learning_the_new_one():

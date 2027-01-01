@@ -30,7 +30,7 @@ QUESTION = re.compile(
 # value and must neither invalidate "预算是430元" nor become a saved fact.
 _FIELD_QUESTION = re.compile(
     r"^(?:哪(?:一?个|些)|谁的|(?:which|whose)\s+).{0,48}(?:数据库|\bdatabase\b)|"
-    r"[:：]\s*(?:what(?: time| day)?|when|where|who|which|how much|how many)[.!]*$|"
+    r"[:：]\s*(?:what(?: time| day| date)?|when|where|who|which|how much|how many)[.!]*$|"
     rf"(?:{_CHANGE}|是|为|在|有|用|[:：]|=)\s*"
     r"(?:谁|多少(?:钱|元)?|几点(?:钟)?|几号|(?:周|星期|礼拜)几|哪(?:里|儿|一?[天个种家款位])?|什么时候)"
     r"[啊呀呢吗]?[。.!！]*$",
@@ -197,11 +197,12 @@ _TENTATIVE = re.compile(
     re.I,
 )
 _ASSIGNMENT = re.compile(rf"^(.{{2,48}}?)(?:{_CHANGE}|(?<=地点)在|是|=|：|\s+is\s+)\s*\S", re.I)
+_ENGLISH_FIELD = r"\b(?:meeting|standup|deadline|due date|code[ -]?name|owner|budget|spending (?:limit|cap))"
 # A short label can introduce a new value without a verb. A colon in
 # a clock time, URL or model ID on its own is not a field separator.
 _COLON_FIELD = re.compile(
     r"^((?!which\b|whose\b|where\b|who\b|请|我想知道)[\w -]{0,40}?"
-    r"(?:预算|代号|数据库|地点|会议|例会|周会|截止日期|\b(?:budget|codename|database|location|meeting|standup|deadline)))"
+    rf"(?:预算|代号|数据库|地点|会议|例会|周会|截止日期|\b(?:database|location)|{_ENGLISH_FIELD}))"
     r"\s*[:：]\s*[^\s。.!！]",
     re.I,
 )
@@ -237,7 +238,7 @@ _USES = re.compile(r"^(.{2,48}?)(?:\s+uses\s+|使用)\s*\S", re.I)
 _NAMED_FIELD = re.compile(
     r"(.{0,48}?)(?:的|['’]s)?\s*"
     r"((?:例会|周会|会议)(?:时间)?|(?:交付)?截止(?:日期|时间)?|代号|负责人|预算|支出上限|"
-    r"\b(?:meeting|standup|deadline|due date|code[ -]?name|owner|budget|spending (?:limit|cap)))"
+    rf"{_ENGLISH_FIELD})"
     r"(?:\s+(?:of|for)\s+(.{1,48}))?",
     re.I,
 )
