@@ -21,6 +21,71 @@ OLLAMA_PORT = 11434
 # whichever this Ollama version reads takes effect.
 OLLAMA_THINK_OFF = {"reasoning_effort": "none", "think": False}
 
+# Thinking models (qwen3, qwen3-vl, glm, deepseek-r1, etc.) spend tokens on
+# hidden reasoning before emitting visible content. Without headroom the
+# planner's 600-token budget can be exhausted by reasoning alone, yielding
+# empty content and "the planner returned no text". This mirrors the pattern
+# used by Anthropic, Gemini and OpenRouter providers.
+THINKING_HEADROOM = 2048
+# Conservative output cap for openai-compatible backends (Ollama, LM Studio,
+# vLLM, etc.). Unused headroom costs nothing; the server will refuse if
+# exceeded.
+MAX_OUTPUT_CAP = 32768
+
+
+def _is_thinking_model(model: str) -> bool:
+    """Detect models that perform hidden reasoning before emitting content."""
+    model_l = model.lower()
+
+    # Known thinking model families - match at start or after / or :
+    # qwen3, qwen3-vl (but not qwen2.5, qwen2.5-vl)
+    for prefix in ("qwen3", "qwen3-vl", "deepseek-r1", "deepseek-reasoner"):
+        if model_l.startswith(prefix) or f"/{prefix}" in model_l or f":{prefix}" in model_l:
+            return True
+
+    # GLM models (glm-4, glm-5, etc. but not glm-3)
+    # Match "glm-" at start or after / or :, then check version
+    for prefix in ("glm",):
+        # Find "glm-" as a component
+        idx = model_l.find(prefix)
+        if idx == 0 or (idx > 0 and model_l[idx - 1] in ("/", ":", "-")):
+            # Check it's followed by version number >= 4
+            after = model_l[idx + len(prefix):]
+            if after and after[0] in ("-", ""):
+                # Extract version number
+                import re
+                m = re.match(r"-?(\d+)", after)
+                if m:
+                    version = int(m.group(1))
+                    if version >= 4:
+                        return True
+                # If no version, assume it's a GLM model that might think
+                # but be conservative - only return True if explicitly glm-4+
+                # For now, require version >= 4
+
+    # Explicit reasoning/thinking/opus tags - match as word boundaries
+    # Use regex to match whole word components
+    import re
+    # Match "reasoning", "thinking", "opus" as separate components
+    # (preceded by /, :, -, _ or start; followed by /, :, -, _, end)
+    for tag in ("reasoning", "thinking", "opus"):
+        pattern = rf"(^|[-_/:]){re.escape(tag)}($|[-_/:])"
+        if re.search(pattern, model_l):
+            return True
+
+    return False
+
+
+def output_budget(model: str, max_tokens: int) -> int:
+    """Effective max_tokens for a turn of `max_tokens` visible tokens.
+
+    For thinking models, add headroom so reasoning tokens don't crowd out
+    the visible reply. Non-thinking models get exactly what was requested.
+    """
+    if _is_thinking_model(model):
+        return max(max_tokens, min(max_tokens + THINKING_HEADROOM, MAX_OUTPUT_CAP))
+    return max_tokens
+
 
 def _requires_unit_temperature(model: str) -> bool:
     # Moonshot's Kimi models (kimi-k2.5 and later, also as moonshotai/kimi-*
@@ -127,7 +192,8 @@ class OpenAICompatibleProvider:
         return h
 
     def payload(self, messages: list[Message], images: Sequence[Frame], max_tokens: int) -> dict:
-        p = build_payload(self.model, messages, images, max_tokens)
+        budget = output_budget(self.model, max_tokens)
+        p = build_payload(self.model, messages, images, budget)
         if self.think_off:
             p.update(OLLAMA_THINK_OFF)
         elif self.reasoning_effort:
