@@ -29,6 +29,7 @@
       <img class="dark" src="assets/freefall-logo-dark.png" alt="Freefall" width="107" height="24">
     </a>
     <nav aria-label="Main">
+      <a href="openai-skydive-alternative-windows/">Windows</a>
       <a href="freefall-vs-openai-skydive/">Vs OpenAI Skydive</a>
       <a href="best-openai-skydive-alternatives/">Alternatives</a>
       <a href="what-leaves-your-computer/">Privacy</a>
@@ -41,10 +42,27 @@
   <section class="hero wrap">
     <h1>The open-source alternative to OpenAI Skydive</h1>
     <p class="lede">Talk to your computer. Freefall sees the screen and clicks, types and scrolls in your apps, with any model you choose. Free and open source (MIT), on Mac, Windows and Linux.</p>
-    <a class="btn" href="https://github.com/walidboulanouar/freefall">
-      <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2.5l2.94 5.96 6.56.95-4.75 4.63 1.12 6.54L12 17.5l-5.87 3.08 1.12-6.54L2.5 9.41l6.56-.95z"/></svg>
-      Star on GitHub
-    </a>
+    <div class="hero-actions" role="group" aria-label="Download Freefall">
+      <a class="btn" href="https://github.com/walidboulanouar/freefall/releases/latest/download/Freefall-windows-x64.msi" download="Freefall-windows-x64.msi">
+        <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M3 5.5l7.5-1v7H3v-6zm8.5-1.1L21 3v8.5h-9.5V4.4zM3 12.5h7.5v7L3 18.5v-6zm8.5 0H21V21l-9.5-1.4v-7.1z"/></svg>
+        Download for Windows
+      </a>
+      <a class="btn btn-secondary" href="https://github.com/walidboulanouar/freefall/releases/latest/download/Freefall-macOS.dmg" download="Freefall-macOS.dmg">
+        <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M16.37 12.6c-.02-2.2 1.8-3.26 1.88-3.31-1.03-1.5-2.62-1.7-3.19-1.73-1.35-.14-2.65.8-3.34.8-.69 0-1.75-.78-2.88-.76-1.48.02-2.85.86-3.61 2.19-1.55 2.68-.39 6.65 1.11 8.82.74 1.07 1.62 2.26 2.77 2.22 1.12-.04 1.54-.72 2.89-.72 1.35 0 1.73.72 2.9.7 1.2-.02 1.96-1.08 2.69-2.16.85-1.24 1.2-2.45 1.22-2.51-.03-.01-2.42-.93-2.44-3.44zM14.18 6.13c.61-.74 1.02-1.77.91-2.8-.88.04-1.95.59-2.58 1.33-.56.65-1.06 1.7-.92 2.7.98.08 1.98-.5 2.59-1.23z"/></svg>
+        Download for Mac
+      </a>
+      <a class="btn btn-secondary" href="https://github.com/walidboulanouar/freefall/releases/latest/download/Freefall-linux-x86_64.AppImage" download="Freefall-linux-x86_64.AppImage">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="M7 10l5 5 5-5"/><path d="M5 19h14"/></svg>
+        Download for Linux
+      </a>
+    </div>
+    <p class="hero-links">
+      <a href="openai-skydive-alternative-windows/#install">Windows install steps</a>
+      <span>&middot;</span>
+      <a href="#install">All installs &amp; checksums</a>
+      <span>&middot;</span>
+      <a href="https://github.com/walidboulanouar/freefall">Star on GitHub</a>
+    </p>
     <p class="stars"><a href="https://github.com/walidboulanouar/freefall/stargazers">42,300+ GitHub stars and 7,000+ forks</a>&nbsp;(as of 24 Dec 2026)</p>
     <div class="hero-media">
       <img src="assets/freefall-hook-talk-small.gif" alt="Freefall in motion: you say what you want, and the Freefall companion flies to the right spot on the screen and does it." width="600" height="600" loading="eager">
@@ -64,6 +82,26 @@
     </ul>
 
     <h2 id="install">Install</h2>
+    <div class="download-grid" role="region" aria-label="Direct downloads">
+      <div class="download-card featured">
+        <strong>Windows (x64)</strong>
+        <p class="meta">Preview installer (<code>.msi</code>). Includes the client, brain, Start menu entry, and CLI on PATH. If SmartScreen appears, click <b>More info</b> &rarr; <b>Run anyway</b>.</p>
+        <a class="btn" href="https://github.com/walidboulanouar/freefall/releases/latest/download/Freefall-windows-x64.msi" download="Freefall-windows-x64.msi">Download .msi</a>
+        <a class="small" href="openai-skydive-alternative-windows/#install">Windows setup guide</a>
+      </div>
+      <div class="download-card">
+        <strong>macOS (Apple silicon)</strong>
+        <p class="meta">macOS 14 or later (<code>.dmg</code>). Full menu-bar app and brain in one download, no Python needed.</p>
+        <a class="btn btn-secondary" href="https://github.com/walidboulanouar/freefall/releases/latest/download/Freefall-macOS.dmg" download="Freefall-macOS.dmg">Download .dmg</a>
+        <a class="small" href="#check-a-download">Verify SHA-256</a>
+      </div>
+      <div class="download-card">
+        <strong>Linux (x86_64)</strong>
+        <p class="meta">Preview AppImage for X11 and Wayland (Ubuntu 22.04+ / glibc 2.35+). Needs <code>libpipewire-0.3.so.0</code>.</p>
+        <a class="btn btn-secondary" href="https://github.com/walidboulanouar/freefall/releases/latest/download/Freefall-linux-x86_64.AppImage" download="Freefall-linux-x86_64.AppImage">Download AppImage</a>
+        <a class="small" href="openai-skydive-alternative-linux/#install">Linux setup guide</a>
+      </div>
+    </div>
     <p><b>Security, official downloads:</b> the only official downloads are the release assets at <a href="https://github.com/walidboulanouar/freefall/releases">https://github.com/walidboulanouar/freefall/releases</a>, the one-line installer from <a href="https://walidboulanouar.github.io/freefall/">https://walidboulanouar.github.io/freefall</a> (the <code>install.sh</code> command below) or <a href="https://freefall.run">freefall.run</a>, and the install commands in the <a href="https://github.com/walidboulanouar/freefall#readme">README</a>. Other repos or sites that use the Freefall name are not maintained by us. Every release file is built in CI and comes with <code>SHA256SUMS</code> and an SBOM: check each download against the release's <code>SHA256SUMS</code> before you install it (<a href="#check-a-download">how</a>). Copies of this page elsewhere may point to other files: report a look-alike repo or site in <a href="https://github.com/walidboulanouar/freefall/issues">an issue</a>.</p>
     <p><b>Mac</b> (macOS 14 or later, Apple silicon): download <a href="https://github.com/walidboulanouar/freefall/releases/latest/download/Freefall-macOS.dmg"><code>Freefall-macOS.dmg</code></a>, the app and its brain in one, no Python or command line tools needed. It is not signed with an Apple Developer ID yet, so open it once, then click <b>Open Anyway</b> in System Settings &gt; Privacy &amp; Security. Or install with one line in Terminal, which checks the download against the release's <code>SHA256SUMS</code> and skips that step:</p>
 <pre tabindex="0" aria-label="Install command"><code>curl -fsSL https://walidboulanouar.github.io/freefall/install.sh | sh</code></pre>

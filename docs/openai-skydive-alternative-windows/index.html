@@ -50,10 +50,18 @@
     <p><b>It is a preview.</b> The installer is not signed yet, so Windows SmartScreen may warn the first time. It is built and tested in CI but still needs more testing on real machines: expect rough edges, and please <a href="https://github.com/walidboulanouar/freefall/issues">report what you find</a>. Drawing on screen is macOS only for now. If you need a signed Windows installer today, <a href="https://github.com/saadkamal/opensky">Opensky</a> (MIT) has one.</p>
   </div>
 
+  <div class="actions">
+    <a class="btn" href="https://github.com/walidboulanouar/freefall/releases/latest/download/Freefall-windows-x64.msi" download="Freefall-windows-x64.msi">
+      <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M3 5.5l7.5-1v7H3v-6zm8.5-1.1L21 3v8.5h-9.5V4.4zM3 12.5h7.5v7L3 18.5v-6zm8.5 0H21V21l-9.5-1.4v-7.1z"/></svg>
+      Download for Windows (.msi)
+    </a>
+    <a href="https://github.com/walidboulanouar/freefall/releases/latest">All releases &amp; SHA256SUMS</a>
+  </div>
+
   <h2 id="install">Install Freefall on Windows</h2>
   <ol>
     <li>Download <a href="https://github.com/walidboulanouar/freefall/releases/latest/download/Freefall-windows-x64.msi"><code>Freefall-windows-x64.msi</code></a> from the <a href="https://github.com/walidboulanouar/freefall/releases/tag/v0.4.0">v0.4.0 release</a>. To check it, compare <code>Get-FileHash Freefall-windows-x64.msi -Algorithm SHA256</code> with the line for that file in <code>SHA256SUMS</code>.</li>
-    <li>Run the installer. It is not signed yet, so Windows SmartScreen may warn the first time. Installing over 0.3.x upgrades it in place.</li>
+    <li>Run the installer. Because it is not code-signed yet, Windows SmartScreen will show &ldquo;Windows protected your PC&rdquo; &mdash; click <b>More info</b>, then <b>Run anyway</b>. Installing over 0.3.x upgrades it in place.</li>
     <li>Give it a model key in a terminal, for example <code>setx OPENROUTER_API_KEY &lt;your key&gt;</code> (or <code>OPENAI_API_KEY</code>, <code>ANTHROPIC_API_KEY</code>, <code>GEMINI_API_KEY</code>), then start Freefall again. If you already opened Freefall, first close the "Freefall brain" window on the taskbar, so the next start picks up the key.</li>
     <li>Open <b>Freefall</b> from the Start menu and type a task. The Start menu entry runs a dry run: it plans the task and shows what it would do, and clicks or types nothing.</li>
     <li>To let it act, name one app from a new terminal: <code>freefall-windows --mode background --private notepad --text "..."</code>. Background mode works inside that app without moving your pointer. Before the first frame the client names every service that gets your screen and asks once (Enter, or <code>--yes</code>). Esc twice stops everything.</li>
