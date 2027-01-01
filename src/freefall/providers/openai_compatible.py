@@ -165,9 +165,15 @@ class OpenAICompatibleProvider:
             if "error" in ev:
                 raise ProviderError(f"{self.vendor} error: {stream_error_text(ev['error'])}")
             for choice in ev.get("choices") or []:
-                text = (choice.get("delta") or {}).get("content")
+                delta = choice.get("delta") or {}
+                text = delta.get("content")
+                # Track reasoning deltas (reasoning_content from DeepSeek/Ollama,
+                # reasoning from OpenRouter/Vercel) to diagnose empty content replies.
+                reasoning_delta = delta.get("reasoning_content") or delta.get("reasoning")
+                if reasoning_delta:
+                    self.timing.reasoning_chars += len(reasoning_delta)
                 if planner:
-                    for part in (choice.get("delta") or {}).get("tool_calls", []):
+                    for part in delta.get("tool_calls", []):
                         if finished or choice.get("index", 0) != 0 or part.get("index", 0) != 0:
                             raise ProviderError("Unexpected additional planner call")
                         if part.get("id"):
@@ -198,6 +204,12 @@ class OpenAICompatibleProvider:
                 created = usage.get("cache_creation_input_tokens")
                 if isinstance(created, int) and not isinstance(created, bool) and created >= 0:
                     self.timing.cache_creation_tokens = created
+                # Capture reasoning tokens from completion_tokens_details (OpenAI-compatible)
+                comp_details = usage.get("completion_tokens_details")
+                if isinstance(comp_details, dict):
+                    rt = comp_details.get("reasoning_tokens")
+                    if isinstance(rt, int) and rt >= 0:
+                        self.timing.reasoning_tokens = rt
                 cost = usage.get("cost")
                 if isinstance(cost, (int, float)) and not isinstance(cost, bool) and cost >= 0:
                     self.timing.cost_usd = float(cost)
