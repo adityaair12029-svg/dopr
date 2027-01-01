@@ -107,6 +107,7 @@ public struct SessionEvents {
     public var frame: (CapturedFrame) -> Void = { _ in }
     /// A current, fixed-text capture problem ended; a safe real frame flowed.
     public var captureRecovered: (String) -> Void = { _ in }
+    public var emergencyStop: () -> Void = {}
     public var liveState: (LiveState) -> Void = { _ in }
     public var liveTranscript: (LiveTranscript) -> Void = { _ in }
     public var liveActivity: (LiveActivity) -> Void = { _ in }
@@ -928,10 +929,10 @@ public final class ClientSession {
         send(EventType.inputTextAppend, InputTextAppend(text: text, replay: replay ? true : nil))
     }
 
-    public func sendAudio(_ chunk: Data, seq: UInt32) {
+    public func sendAudio(_ chunk: Data, seq: UInt32, speechPlanner: Bool = false) {
         guard mayTalk else { return }
-        talk.keep(chunk)
-        connection.send(media: MediaFrame(kind: .pcm16, ts: clock.now(), seq: seq, payload: chunk))
+        if !speechPlanner { talk.keep(chunk) }
+        connection.send(media: MediaFrame(kind: speechPlanner ? .speechPlanner : .pcm16, ts: clock.now(), seq: seq, payload: chunk))
     }
 
     /// This push to talk's audio, kept on this Mac only for the on-device
@@ -1070,12 +1071,17 @@ public final class ClientSession {
         return "off_target_app: Private mode inserts only into \(app); switch to it and try again"
     }
 
+    public var canDetectEscape: Bool {
+        guard let tap, let port = tap.tap else { return false }
+        return tap.isEnabled(port)
+    }
+
     /// Start the always-on live session (voice + screen). Audio then goes to
     /// the live model continuously via `sendAudio`; no `endAudio` needed.
-    public func startLive(provider: String? = nil) {
+    public func startLive(provider: String? = nil, speechURL: String? = nil) {
         stopped = false
         tap?.resetKillSwitch()
-        send(EventType.liveStart, LiveStart(provider: provider, speak: speakLive))
+        send(EventType.liveStart, LiveStart(provider: provider, speak: speakLive, speech_url: speechURL))
     }
 
     public func stopLive() {
@@ -2278,7 +2284,8 @@ public final class ClientSession {
     /// on, and never while Live is talking itself.
     func say(_ text: String) {
         overlay?.model.say(text)
-        if Freefall.voiceOutput, live == nil, !stopped { speaker?.speak(text) }
+        // Only the speech planner needs local speech synthesis in Live.
+        if Freefall.voiceOutput, !stopped, live == nil || (live?.provider == CustomServer.live && speakLive) { speaker?.speak(text) }
         events.say(text)
     }
 
@@ -2986,6 +2993,7 @@ public final class ClientSession {
         queue.removeAll()
         insertPending = false
         if scope == .escape {
+            events.emergencyStop()
             voice?.flush()
             escapePressed()
             cancelOnDeviceSpeech()

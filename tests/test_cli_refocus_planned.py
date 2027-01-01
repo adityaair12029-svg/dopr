@@ -1181,6 +1181,7 @@ MAIN = (0.0, 0.0, 1440.0, 900.0)
 SECOND = (1440.0, 0.0, 1920.0, 1080.0)
 CHROME = (4, BROWSER, 0, (0, 24, 1440, 876))
 CHROME_2 = (5, BROWSER, 0, (1440, 0, 1920, 1080))
+LIVE_INDICATOR = (78, FREEFALL, 25, (570, 36, 300, 46))  # representative Stop Live panel
 
 
 def mac_rows(windows):
@@ -1219,6 +1220,20 @@ def mac_rows(windows):
             {MAIN},
             None,
             id="freefall_pill_not_looked_through",
+        ),
+        pytest.param(
+            [(70, FREEFALL, 1000, MAIN), LIVE_INDICATOR, CHROME],
+            (812, 58),
+            {MAIN},
+            None,
+            id="stop_live_panel_blocks_the_window_behind_it",
+        ),
+        pytest.param(
+            [(70, FREEFALL, 1000, MAIN), LIVE_INDICATOR, CHROME],
+            (812, 180),
+            {MAIN},
+            (4, BROWSER),
+            id="outside_stop_live_panel_the_target_is_still_named",
         ),
         pytest.param(
             [(74, FREEFALL, 1000, (0, 0, 1440, 899)), CHROME],
@@ -1320,6 +1335,9 @@ SHIPPING = ("FreefallApp", "FreefallClient", "FreefallCore")  # the ai.freefall.
 # Every place the Freefall app makes a window or sets a window level, by file.
 WINDOW_SITES = {
     ("CommandPanel.swift", "contentRect"): 1,
+    # The non-resizable Stop Live panel takes clicks only within its content-sized frame.
+    ("LiveIndicator.swift", "contentRect"): 1,
+    ("LiveIndicator.swift", "level"): 1,
     ("Shots.swift", "contentRect"): 1,
     ("Overlay.swift", "contentRect"): 1,
     ("DrawOverlay.swift", "contentRect"): 1,
@@ -1362,6 +1380,11 @@ def test_freefall_full_display_windows_are_the_click_through_overlays():
                     if pat.search(line):
                         found[(path.name, kind)] = found.get((path.name, kind), 0) + 1
     assert found == WINDOW_SITES
+
+    indicator = (APP_SOURCES / "FreefallApp" / "LiveIndicator.swift").read_text(encoding="utf-8")
+    assert "contentRect: NSRect(origin: .zero, size: view.fittingSize)" in indicator
+    assert ".fixedSize()" in indicator and ".resizable" not in indicator
+    assert "panel.level = .statusBar" in indicator
 
     overlay = (APP_SOURCES / "FreefallClient" / "UI" / "Overlay.swift").read_text(encoding="utf-8")
     panel = overlay.split("final class OverlayPanel: NSPanel", 1)[1].split("\n}\n", 1)[0]

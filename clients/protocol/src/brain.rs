@@ -227,6 +227,9 @@ pub struct FrameMeta {
 pub struct LiveStart {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
+    /// Exact speech destination confirmed for this speech-planner activation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speech_url: Option<String>,
     /// Spoken replies are opt-in: anything but true keeps the voice silent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speak: Option<bool>,

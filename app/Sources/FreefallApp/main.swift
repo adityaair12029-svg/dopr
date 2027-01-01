@@ -30,6 +30,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     var commandPanel: NSPanel?
     /// Notes each app other than Freefall that becomes active (AppState.appActivated).
     var activationWatch: NSObjectProtocol?
+    private var livePanel: NSPanel?
     private var indicatorObserver: AnyCancellable?
     /// Built-in updates (design: src/freefall/update.py): nothing is asked until the user clicks
     /// "Check for Updates…" or turns on the daily check.
@@ -64,6 +65,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         NSApp.mainMenu = main
     }
 
+    @objc private func screenLocked(_ notification: Notification) {
+        state.setLive(false)
+    }
+
     func applicationDidFinishLaunching(_ n: Notification) {
         // No Accessibility read before Freefall asked on a fresh install (AccessibilityCheck):
         // on macOS 26 the read itself opens a hidden alert that blocks Screen Recording.
@@ -75,6 +80,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         try? FileManager.default.createDirectory(at: UpdateController.profile, withIntermediateDirectories: true)
         SecureFieldMask.manualStateFile = UpdateController.profile.appendingPathComponent("manual-accessibility.json")
         SecureFieldMask.restoreAfterCrash()
+        DistributedNotificationCenter.default().addObserver(self, selector: #selector(screenLocked(_:)),
+            name: Notification.Name("com.apple.screenIsLocked"), object: nil)
+        for name in [NSWorkspace.willSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
+            NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(screenLocked(_:)), name: name, object: nil)
+        }
         let u = UpdateController(state: state)
         u.changed = { [weak self] in self?.refreshUpdateItem() }
         state.openUpdate = { [weak self, weak u] in
@@ -102,7 +112,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             .combineLatest(state.$label, state.$listening)
             .sink { [weak self] _ in
                 // Published emits before the properties are set.
-                DispatchQueue.main.async { self?.refreshIndicator() }
+                DispatchQueue.main.async {
+                    self?.refreshIndicator()
+                    self?.refreshLivePanel()
+                }
             }
         state.showDisclosure = { [weak self] in
             guard let self, self.windows["onboarding"]?.isVisible != true else { return }
@@ -227,6 +240,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     func popoverDidClose(_ notification: Notification) {
         popoverWatch.forEach(NotificationCenter.default.removeObserver)
         popoverWatch = []
+        if state.livePrompt != nil { state.setLive(false) }
     }
 
     /// The popover's content (the box under its arrow) must lie inside the
@@ -359,10 +373,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     func applicationWillTerminate(_ n: Notification) {
+        DistributedNotificationCenter.default().removeObserver(self)
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
         state.session?.close()
         state.cancelChatGPTSignIn?()  // a `codex login` still waiting stops with the app
         state.brain.stop()  // only stops a brain this app started
         SecureFieldMask.restoreManualAccessibility()  // Electron apps and browsers go back as they were
+    }
+
+    @MainActor private func refreshLivePanel() {
+        if state.live && state.isCustom {
+            if livePanel == nil {
+                livePanel = LiveIndicator.make(state: state)
+                livePanel?.orderFrontRegardless()
+            }
+        } else {
+            livePanel?.orderOut(nil)
+            livePanel = nil
+        }
     }
 
     /// "Screen → OpenAI" next to the icon while frames stream, with the full

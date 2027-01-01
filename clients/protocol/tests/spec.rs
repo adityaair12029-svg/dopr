@@ -198,6 +198,17 @@ fn brain_payloads_round_trip_with_every_field() {
 }
 
 #[test]
+fn live_speech_url_is_optional_and_only_accepts_strings_or_null() {
+    for payload in [json!({}), json!({"speech_url": null})] {
+        let start: LiveStart = serde_json::from_value(payload).unwrap();
+        assert_eq!(start.speech_url, None);
+        assert_eq!(serde_json::to_value(start).unwrap(), json!({}));
+    }
+    assert!(ClientEvent::decode("live.start", json!({"speech_url": true})).is_err());
+    assert!(ClientEvent::decode("live.start", json!({"speechUrl": "wrong key"})).is_err());
+}
+
+#[test]
 fn unknown_fields_and_wrong_directions_are_refused() {
     let bad = ClientEvent::decode(
         "confirm.reply",

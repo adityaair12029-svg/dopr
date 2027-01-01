@@ -13,7 +13,7 @@ from typing import Sequence
 
 from ..audio.utterance import is_stop
 from ..types import Frame
-from .addressed import REQUEST, UNSURE, addressed
+from .addressed import COMPUTER_VERBS, FILLERS, REQUEST, SHARED_VERBS, UNSURE, addressed
 from .base import Answer, Question
 
 # Irreversible, high-risk actions only: sending (a form submit sends what was
@@ -446,6 +446,29 @@ def addressed_probability(text: str) -> float:
     return REQUEST if p == UNSURE and imperative(text) else p
 
 
+def complete_instruction(text: str) -> bool:
+    """Conservative offline check for a finished utterance, never a partial.
+
+    Require an instruction and separate content. Reuse the existing vocabulary
+    and allow unspaced scripts. A bare verb or trailing pause is insufficient.
+    """
+    text = normalize(text).strip()
+    if text.endswith((",", ":", "-", "...", "—")):
+        return False
+    if imperative(text):
+        for pattern in (IMPERATIVE_I18N, IMPERATIVE_I18N_PLAIN):
+            text = pattern.sub(" ", text)
+        return any(c.isalnum() for c in text)
+    words = re.findall(r"\w+", text)
+    # The separate addressed_to_agent predicate judges whether the computer
+    # was asked. Require content after an English request verb as well.
+    while words and words[-1] in FILLERS:
+        words.pop()
+    if not words or words[-1] in {"and", "or", "to", "the", "of", "for", "a", "an", "in", "my", "on", "with"}:
+        return False
+    return any(word in COMPUTER_VERBS or word in SHARED_VERBS for word in words[:-1])
+
+
 def risk_level(text: str, levels: int = 5) -> float:
     """0 .. levels-1. A Hinglish "don't" phrase ("mat bhejo") does not count
     (`without_negations`); every other risk word counts on the whole text, so
@@ -471,6 +494,8 @@ class LocalDecider:
             if q.kind == "predicate":
                 if q.name == "addressed_to_agent":
                     a.probability = addressed_probability(text)
+                elif q.name == "intent_complete" and state and state.get("utterance_ended"):
+                    a.probability = 0.85 if complete_instruction(text) else 0.3
                 elif q.name == "needs_replan":
                     a.probability = 0.1
                 elif q.name == "step_done":

@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use freefall_client_core::media::HEADER_BYTES;
+use freefall_client_core::media::{self, HEADER_BYTES, MediaKind};
 use freefall_client_core::privacy::{AxNode, CaptureScope, TargetBinding, element_table};
 use freefall_client_core::protocol::*;
 use serde_json::{Value, json};
@@ -71,6 +71,25 @@ fn same_events_media_header_and_modes() {
     for cap in CAPABILITIES {
         assert!(s["x-capabilities"].as_array().unwrap().contains(&json!(cap)));
     }
+}
+
+#[test]
+fn media_kinds_round_trip_with_their_wire_ids() {
+    let s = spec();
+    let kinds = s["x-media"]["kinds"].as_object().unwrap();
+    let expected = [
+        (MediaKind::ScreenFrame, "screen_frame"),
+        (MediaKind::AudioIn, "audio_in"),
+        (MediaKind::VoiceOut, "voice_out"),
+        (MediaKind::SpeechPlannerIn, "speech_planner_in"),
+    ];
+    assert_eq!(kinds.len(), expected.len());
+    for (kind, name) in expected {
+        let frame = media::encode(kind, 0.5, 17, &[1, 2]);
+        assert_eq!(kinds[&frame[0].to_string()]["name"], name);
+        assert_eq!(media::decode(&frame).unwrap(), (kind, 0.5, 17, &[1, 2][..]));
+    }
+    assert_eq!(MediaKind::from_byte(255), None);
 }
 
 #[test]

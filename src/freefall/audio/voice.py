@@ -150,6 +150,12 @@ class VoicePipeline:
             questions.append(INTENT_COMPLETE)
         return await self._ask(questions, text)
 
+    async def complete_request_probability(self, text: str) -> tuple[float | None, float]:
+        """Hands-free speech needs both checks on a single ended utterance.
+        Use the same scoring as partials without storing transcript events.
+        """
+        return await self._ask([dq.addressed_to_agent(), INTENT_COMPLETE], text, ended=True)
+
     async def _continues(self, request: str, added: str) -> tuple[float | None, float]:
         """P(the words heard after a pause continue the request): the highest
         of CONTINUE_SAMPLES answers asked at once (None only when all fail).
@@ -162,13 +168,18 @@ class VoicePipeline:
         ps = [p for p, _ in answers if p is not None]
         return (max(ps) if ps else None), max(ms for _, ms in answers)
 
-    async def _ask(self, questions: list[dq.Question], text: str) -> tuple[float | None, float]:
+    async def _ask(self, questions: list[dq.Question], text: str, *, ended: bool = False) -> tuple[float | None, float]:
         """The smallest probability of the predicates; None on a failure."""
+        if self.decider is None:
+            return None, 0.0
         expected = {(q.name, q.kind) for q in questions}
         t0 = time.perf_counter()
         try:
             async with asyncio.timeout(5.0):
-                answers = await self.decider.decide(questions, text=text)
+                if ended:
+                    answers = await self.decider.decide(questions, text=text, state={"utterance_ended": True})
+                else:
+                    answers = await self.decider.decide(questions, text=text)
             # An early intent skips the final address check. Require every judgment exactly once.
             received = {(a.name, a.kind) for a in answers}
             probability = None
