@@ -57,6 +57,7 @@ QUERY_TIMEOUT = 10.0
 class Bridge:
     def __init__(self):
         self.local = None
+        self.refused = set()  # Windows endpoint files whose port refused a connection
 
     async def close(self):
         if self.local:
@@ -64,16 +65,27 @@ class Bridge:
             self.local = None
 
     @staticmethod
-    async def _open_windows(path):
+    async def _open_windows(path, refused=None):
         """(reader, writer, token) for the brain's loopback control port, or
-        None when no brain is running (missing, stale or malformed endpoint)."""
+        None when no brain is running (missing, stale or malformed endpoint).
+        A brain stopped by closing its window leaves its endpoint file, and
+        Windows takes about 2 s to refuse a loopback connect: an endpoint in
+        `refused` is not tried again until the file changes."""
         try:
-            endpoint = json.loads(Path(path).read_text(encoding="utf-8"))
+            text = Path(path).read_text(encoding="utf-8")
+            if refused is not None and text in refused:
+                return None
+            endpoint = json.loads(text)
             port, token = int(endpoint["port"]), endpoint["token"]
             if not isinstance(token, str):
                 return None
             async with asyncio.timeout(5):
-                reader, writer = await asyncio.open_connection("127.0.0.1", port, limit=16 << 20)
+                try:
+                    reader, writer = await asyncio.open_connection("127.0.0.1", port, limit=16 << 20)
+                except ConnectionRefusedError:
+                    if refused is not None:
+                        refused.add(text)
+                    raise
         except (OSError, ValueError, KeyError, TypeError, TimeoutError):
             return None
         return reader, writer, token
@@ -94,7 +106,7 @@ class Bridge:
     async def call(self, op, **args):
         path = socket_path(int(os.getenv("FREEFALL_PORT", "8765")))
         if sys.platform == "win32":
-            conn = await self._open_windows(path)
+            conn = await self._open_windows(path, self.refused)
         else:
             conn = await self._open_unix(path)
         if conn is not None:
